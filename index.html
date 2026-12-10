@@ -94,7 +94,7 @@ class MirrorGroup:
     auto_failover: bool = True
     health_timeout: float = 10.0  # seconds without heartbeat before failover
 
-    def get_active_node(self) -> Node:
+    def get_active_node(self) -> Optional[Node]:
         """Return the node that should currently receive traffic."""
 
         now = time.time()
@@ -112,8 +112,8 @@ class MirrorGroup:
                 self.mirror.status = NodeStatus.ACTIVE
             return self.mirror
 
-        # Fallback to primary even if unhealthy (last resort)
-        return self.primary
+        # Last resort: stale primary, but never one that is explicitly DOWN/DRAINING
+        return self.primary if self.primary.is_available() else None
 
     def mark_primary_down(self) -> None:
         self.primary.status = NodeStatus.DOWN
@@ -251,6 +251,18 @@ class BlackBoxRouter:
             if node:
                 node.heartbeat()
 
+    def heartbeat_all(self) -> None:
+        """Beat every node that is not DOWN.
+
+        Nodes here are in-process objects, so nothing else ever refreshes their
+        heartbeat and they would all be treated as dead after a few seconds.
+        Replace with real health pings when nodes become remote.
+        """
+        with self._lock:
+            for node in self._nodes.values():
+                if node.status != NodeStatus.DOWN:
+                    node.heartbeat()
+
     # ---------- Core routing logic ----------
 
     def _eligible_nodes_for_role(self, role: NodeRole) -> List[Node]:
@@ -290,6 +302,9 @@ class BlackBoxRouter:
         if not nodes:
             return None
 
+        # Prefer ACTIVE nodes; only spill onto STANDBY if nothing is active
+        nodes = [n for n in nodes if n.status == NodeStatus.ACTIVE] or nodes
+
         best_node = max(nodes, key=lambda n: self._score_node(n, traffic_class))
         return best_node
 
@@ -307,16 +322,16 @@ class BlackBoxRouter:
         - Otherwise chooses best node by role and score
         """
 
-        # KillSwitch gate
-        if not self.kill_switch.allows(traffic_class):
-            self.metrics.blocked_by_kill_switch += 1
-            self.metrics.last_decision_summary = (
-                f"Blocked {traffic_class.value} due to kill switch state="
-                f"{self.kill_switch.state.value}"
-            )
-            return None
-
         with self._lock:
+            # KillSwitch gate (inside the lock so metrics stay consistent)
+            if not self.kill_switch.allows(traffic_class):
+                self.metrics.blocked_by_kill_switch += 1
+                self.metrics.last_decision_summary = (
+                    f"Blocked {traffic_class.value} due to kill switch state="
+                    f"{self.kill_switch.state.value}"
+                )
+                return None
+
             chosen: Optional[Node] = None
 
             # Prefer a specific mirror group if requested
@@ -620,7 +635,6 @@ if __name__ == "__main__":
     blocked_node = shade.route_market_data()
     print("After kill switch, market data node:", blocked_node)
     print("Snapshot:", shade.router.snapshot_state())
-
 from __future__ import annotations
 
 import asyncio
@@ -658,6 +672,12 @@ class MarketEventType(str, Enum):
     TICK = "tick"          # last price, mid price, etc
     ORDER_BOOK = "order_book"
     TRADE = "trade"        # individual fills
+
+
+def _normalize_ts(ts: Any) -> float:
+    """Coerce to unix seconds; many exchanges send epoch milliseconds."""
+    value = float(ts)
+    return value / 1000.0 if value > 1e11 else value
 
 
 @dataclass
@@ -870,7 +890,7 @@ class MarketWebSocketClient:
                 source=f"ws:{self.config.name}:{symbol}",
                 symbol=symbol,
                 event_type=event_type,
-                timestamp=float(ts),
+                timestamp=_normalize_ts(ts),
                 payload=payload,
             )
         except Exception as e:  # noqa: BLE001
@@ -885,7 +905,10 @@ class MarketWebSocketClient:
                     router.route_market_event(event)
             except Exception as e:  # noqa: BLE001
                 logger.error("WS feed %s crashed: %s. Reconnecting in 3s", self.config.name, e)
-                await asyncio.sleep(3)
+            else:
+                logger.warning("WS feed %s closed. Reconnecting in 3s", self.config.name)
+            # Always back off, otherwise a clean server-side close = busy reconnect loop
+            await asyncio.sleep(3)
 
 
 # ==========================
@@ -930,7 +953,7 @@ class InsiderAPIClient:
             params["after_id"] = self._last_seen_id
 
         url = f"{self.config.base_url}{self.config.latest_signals_path}"
-        async with session.get(url, params=params, headers=headers, timeout=15) as resp:
+        async with session.get(url, params=params, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
             resp.raise_for_status()
             data = await resp.json()
 
@@ -951,16 +974,15 @@ class InsiderAPIClient:
                 try:
                     records = await self._fetch_latest(session)
                     for record in records:
+                        # Advance the cursor first so one unmappable record is not refetched forever
+                        if isinstance(record, dict) and "id" in record:
+                            self._last_seen_id = str(record["id"])
+
                         try:
                             event = self.map_record(record)
                         except Exception as e:  # noqa: BLE001
                             logger.warning("Failed to map insider record from %s: %s", self.config.name, e)
                             continue
-
-                        # Track last seen id if present
-                        rid = str(record.get("id")) if isinstance(record, dict) and "id" in record else None
-                        if rid:
-                            self._last_seen_id = rid
 
                         router.route_insider_event(event)
 
@@ -1021,7 +1043,7 @@ def demo_insider_mapper(record: Dict[str, Any]) -> InsiderFlowEvent:
         direction=direction,
         confidence=confidence,
         note=str(note),
-        timestamp=float(ts),
+        timestamp=_normalize_ts(ts),
         raw=record,
     )
 
@@ -1043,8 +1065,15 @@ class IngestionStack:
     market_client: MarketWebSocketClient
     insider_client: InsiderAPIClient
 
+    async def _heartbeat_loop(self, interval: float = 2.0) -> None:
+        """Keep in-process nodes alive so the router does not fail everything over."""
+        while True:
+            self.shade.router.heartbeat_all()
+            await asyncio.sleep(interval)
+
     async def run_forever(self) -> None:
         tasks = [
+            asyncio.create_task(self._heartbeat_loop()),
             asyncio.create_task(self.market_client.run(self.router)),
             asyncio.create_task(self.insider_client.run(self.router)),
         ]
@@ -1133,7 +1162,6 @@ if __name__ == "__main__":
         asyncio.run(_demo_main())
     except KeyboardInterrupt:
         print("Ingestion layer stopped.")
-
 from __future__ import annotations
 
 import math
@@ -1257,7 +1285,8 @@ class PipelineHealthSnapshot:
             score *= 0.4
 
         # Penalize high latency
-        if self.rolling_latency_ms:
+        # quantiles() raises StatisticsError with fewer than 2 points
+        if len(self.rolling_latency_ms) >= 2:
             p95 = statistics.quantiles(self.rolling_latency_ms, n=100)[94]
             if p95 > 500:
                 score *= 0.8
@@ -1329,8 +1358,11 @@ class SymbolContext:
         if not last_tick:
             return 0.6  # weak positive if we at least have tape
 
-        price = float(last_tick.payload.get("price") or last_tick.payload.get("last") or 0.0)
-        prev_price = float(last_tick.payload.get("prev_price") or price)
+        try:
+            price = float(last_tick.payload.get("price") or last_tick.payload.get("last") or 0.0)
+            prev_price = float(last_tick.payload.get("prev_price") or price)
+        except (TypeError, ValueError):
+            return 0.5  # unparseable tick, stay neutral
         delta = price - prev_price
 
         for ins in recent_insider:
@@ -1453,8 +1485,11 @@ class TrustGate:
             reasons=reasons,
         )
 
-        # Record that this event was processed successfully
-        rep.record_ok()
+        # Schema problems count against the source's reputation; clean events count for it
+        if schema_score < 1.0:
+            rep.record_error()
+        else:
+            rep.record_ok()
 
         # Keep history compact
         self.history.append(assessment)
@@ -1527,8 +1562,10 @@ class TrustGate:
         # For now: use context alignment for insider events, neutral for pure tape
         if isinstance(event, InsiderFlowEvent):
             align = ctx.recent_alignment_score()
-            reason = f"triangulation_insider_align={align:.2f}"
-            return (align, reason)
+            conf = max(0.0, min(1.0, event.confidence))  # confidence was previously ignored
+            score = 0.6 * align + 0.4 * conf
+            reason = f"triangulation_insider align={align:.2f},conf={conf:.2f}"
+            return (score, reason)
 
         # For market events just give a modest positive score by default
         reason = "triangulation_market_neutral=0.7"
@@ -1751,6 +1788,8 @@ class BlackSwanConfig:
     allow_below_trust_gate: bool = True
     # Hard floor for completely untrusted noise
     min_stability_floor: float = 40.0
+    # Floor on the baseline std so a flat history can't make z-scores explode
+    min_std: float = 0.5
 
 
 # ==========================
@@ -1793,20 +1832,21 @@ class BlackSwanEngine:
 
         symbol = assessment.event.symbol
         stats = self._get_stats(symbol)
-        stats.record(assessment)
 
         now = assessment.event.timestamp or time.time()
 
         # Clean old swans from memory
         self._prune_recent_swans(now)
 
-        # Basic gate: don't even try if we have almost no history
-        if not stats.has_enough_history():
-            return None
-
+        # Baseline must come from PRIOR history only. Including the event being
+        # tested drags the mean up and inflates std, which suppresses its own z-score.
         mean, std = stats.stability_baseline()
+        stats.record(assessment)
+
+        # Not enough history yet
         if mean is None or std is None:
             return None
+        std = max(std, self.config.min_std)
 
         score = assessment.stability_score
 
@@ -2014,7 +2054,8 @@ if __name__ == "__main__":
         print("z-score:", swan.raw_score_z)
         print("reasons:", swan.reasons)
     else:
-        print("No black swan detected.")e
+        print("No black swan detected.")
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -2684,14 +2725,14 @@ if __name__ == "__main__":
       <div class="login-title-row">
         <div>
           <div class="login-title">Operation Green 22</div>
-          <div class="login-subtitle">Admin console lockscreen · Rusty twenty two</div>
+          <div class="login-subtitle">Admin console lockscreen</div>
         </div>
         <div class="pill-label">Verified node</div>
       </div>
 
   <div class="field-block">
     <label class="field-label" for="loginUser">Username</label>
-    <input id="loginUser" class="text-input" type="text" autocomplete="off" placeholder="Rusty twenty two" />
+    <input id="loginUser" class="text-input" type="text" autocomplete="off" placeholder="Username" />
   </div>
 
   <div class="field-block">
@@ -2706,7 +2747,7 @@ if __name__ == "__main__":
 
   <div class="login-note-row">
     <span>Node: Private · Dark mode only</span>
-    <span>Hint: Rusty twenty two · 8236</span>
+    <span>Authorized operators only</span>
   </div>
 
   <div class="login-error" id="loginError"></div>
@@ -2733,7 +2774,7 @@ if __name__ == "__main__":
 
   <div class="user-chip">
     <div class="user-dot"></div>
-    <span>Rusty twenty two</span>
+    <span>Operator</span>
   </div>
 </header>
 
@@ -2864,22 +2905,61 @@ if __name__ == "__main__":
     const loginGate = document.getElementById("loginGate");
     const appShell = document.getElementById("appShell");
 
+function sha256(s){
+  const bytes=new TextEncoder().encode(s),l=bytes.length,bitLen=l*8;
+  const padLen=((l+9+63)>>6)<<6,buf=new Uint8Array(padLen);buf.set(bytes);buf[l]=0x80;
+  const dv=new DataView(buf.buffer);dv.setUint32(padLen-4,bitLen>>>0);dv.setUint32(padLen-8,Math.floor(bitLen/4294967296));
+  const h=H0.slice(),w=new Array(64),rotr=(x,n)=>(x>>>n)|(x<<(32-n));
+  for(let o=0;o<padLen;o+=64){
+    for(let i=0;i<16;i++)w[i]=dv.getUint32(o+i*4);
+    for(let i=16;i<64;i++){const s0=rotr(w[i-15],7)^rotr(w[i-15],18)^(w[i-15]>>>3),s1=rotr(w[i-2],17)^rotr(w[i-2],19)^(w[i-2]>>>10);w[i]=(w[i-16]+s0+w[i-7]+s1)|0;}
+    let [a,b,c,d,e,f,g,hh]=h;
+    for(let i=0;i<64;i++){const S1=rotr(e,6)^rotr(e,11)^rotr(e,25),ch=(e&f)^(~e&g),t1=(hh+S1+ch+K[i]+w[i])|0,S0=rotr(a,2)^rotr(a,13)^rotr(a,22),maj=(a&b)^(a&c)^(b&c),t2=(S0+maj)|0;hh=g;g=f;f=e;e=(d+t1)|0;d=c;c=b;b=a;a=(t1+t2)|0;}
+    [a,b,c,d,e,f,g,hh].forEach((v,i)=>{h[i]=(h[i]+v)|0;});
+  }
+  return h.map(x=>(x>>>0).toString(16).padStart(8,"0")).join("");
+}
+const K=[1116352408,1899447441,-1245643825,-373957723,961987163,1508970993,-1841331548,-1424204075,-670586216,310598401,607225278,1426881987,1925078388,-2132889090,-1680079193,-1046744716,-459576895,-272742522,264347078,604807628,770255983,1249150122,1555081692,1996064986,-1740746414,-1473132947,-1341970488,-1084653625,-958395405,-710438585,113926993,338241895,666307205,773529912,1294757372,1396182291,1695183700,1986661051,-2117940946,-1838011259,-1564481375,-1474664885,-1035236496,-949202525,-778901479,-694614492,-200395387,275423344,430227734,506948616,659060556,883997877,958139571,1322822218,1537002063,1747873779,1955562222,2024104815,-2067236844,-1933114872,-1866530822,-1538233109,-1090935817,-965641998],H0=[1779033703,-1150833019,1013904242,-1521486534,1359893119,-1694144372,528734635,1541459225];
+
+    // Credentials are stored only as a salted SHA-256 hash. This is a client-side gate:
+    // it keeps the values off the screen but is NOT real security. Use server auth for that.
+    const AUTH_HASH = "710f6638244a35a8a40c3fa920f07aa837d8cb635ebc409fc040f1ed62623814";
+    let failedAttempts = 0;
+    let lockedUntil = 0;
+
     function attemptLogin() {
+      const now = Date.now();
+      if (now < lockedUntil) {
+        loginError.textContent = "Too many attempts. Wait a few seconds.";
+        return;
+      }
+
       const u = (loginUser.value || "").trim();
       const p = (loginPass.value || "").trim();
 
-      if (u === "Rusty twenty two" && p === "8236") {
+      if (sha256("g22|" + u + "|" + p) === AUTH_HASH) {
+        failedAttempts = 0;
         loginError.textContent = "";
+        loginPass.value = "";
+        loginUser.value = "";
         loginGate.style.display = "none";
         appShell.style.display = "flex";
       } else {
-        loginError.textContent = "Access denied. Check Rusty twenty two · 8236 and try again.";
+        failedAttempts += 1;
+        if (failedAttempts >= 5) {
+          lockedUntil = now + 10000;
+          failedAttempts = 0;
+        }
+        loginError.textContent = "Access denied.";
+        loginPass.value = "";
       }
     }
 
     loginBtn.addEventListener("click", attemptLogin);
-    loginPass.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") attemptLogin();
+    [loginUser, loginPass].forEach((el) => {
+      el.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") attemptLogin();
+      });
     });
 
     // ------------- Dummy data wiring for UI preview -------------
@@ -3020,7 +3100,7 @@ if __name__ == "__main__":
 
     function renderTopTier() {
       topTierList.innerHTML = "";
-      const top = sampleSignals.slice(0, 3);
+      const top = [...sampleSignals].sort((a, b) => b.stability - a.stability).slice(0, 3);
       top.forEach((s) => {
         const card = document.createElement("div");
         card.className = "deal-card";
@@ -3142,20 +3222,22 @@ if __name__ == "__main__":
       const weight = parseFloat(confWeight.value);
 
       confWeightLabel.textContent = `${weight.toFixed(1)}x`;
-      if (!isFinite(acct) || !isFinite(risk) || !isFinite(entry) || !isFinite(stop) || entry <= stop) {
+      if (!isFinite(acct) || !isFinite(risk) || !isFinite(entry) || !isFinite(stop) ||
+          acct <= 0 || risk <= 0 || entry <= 0 || entry === stop) {
         calcOutput.textContent = "Fill account, risk, entry, and stop to size the trade.";
         return;
       }
 
       const riskDollarBase = acct * (risk / 100);
       const riskDollar = riskDollarBase * weight;
-      const perUnitRisk = entry - stop;
+      const side = entry > stop ? "Long" : "Short"; // stop below entry = long, above = short
+      const perUnitRisk = Math.abs(entry - stop);
       const units = Math.floor(riskDollar / perUnitRisk);
       const notional = units * entry;
 
       calcOutput.innerHTML = `
         <div>Risk budget: <strong>$${riskDollar.toFixed(2)}</strong> (${risk.toFixed(2)}% × ${weight.toFixed(1)}x)</div>
-        <div>Position size: <strong>${units.toLocaleString()} units</strong></div>
+        <div>Position size: <strong>${units.toLocaleString()} units</strong> (${side})</div>
         <div>Approx notional: <strong>$${notional.toFixed(2)}</strong></div>
       `;
       riskLabel.textContent = `Risk: ${risk.toFixed(2)}% per trade · weight ${weight.toFixed(1)}x`;
