@@ -1,2910 +1,337 @@
-from __future__ import annotations
-
-import enum
-import threading
-import time
-import uuid
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Callable
-
-
-# ==========================
-#  ENUMS AND BASIC MODELS
-# ==========================
-
-
-class NodeRole(enum.Enum):
-    """Logical roles inside Team Shade Network."""
-
-    INGESTION = "ingestion"        # Raw data intake, feeds, websockets
-    PROCESSOR = "processor"        # Signal processing, ML, filters
-    STORAGE = "storage"            # Long / short term data storage
-    EDGE_CACHE = "edge_cache"      # Low latency cached responses
-    FACADE = "facade"              # Public-facing or proxy layer (e.g. Vercel edge)
-
-
-class NodeStatus(enum.Enum):
-    ACTIVE = "active"
-    STANDBY = "standby"
-    DOWN = "down"
-    DRAINING = "draining"  # Finishing current work but not taking new
-
-
-class TrafficClass(enum.Enum):
-    """Types of flows the black box can treat differently."""
-
-    MARKET_DATA = "market_data"        # Price feeds, order books
-    SIGNALS = "signals"                # Computed trade signals
-    ADMIN = "admin"                    # Control plane, kill switch, ops
-    METRICS = "metrics"                # System telemetry
-
-
-# ==========================
-#  HARDWARE / NODE PROFILE
-# ==========================
-
-
-@dataclass
-class HardwareProfile:
-    """Simple representation of a machine / instance capabilities."""
-
-    name: str
-    cpu_cores: int
-    memory_gb: float
-    storage_gb: float
-    network_gbps: float
-    # Weight/score to bias routing toward stronger boxes
-    performance_score: float
-
-
-@dataclass
-class Node:
-    """Single logical node in Team Shade Network."""
-
-    id: str
-    role: NodeRole
-    profile: HardwareProfile
-    status: NodeStatus = NodeStatus.STANDBY
-    zone: str = "primary"  # "primary" or "shadow" etc
-    labels: Dict[str, str] = field(default_factory=dict)
-    last_heartbeat: float = field(default_factory=time.time)
-
-    def is_available(self) -> bool:
-        return self.status in {NodeStatus.ACTIVE, NodeStatus.STANDBY}
-
-    def heartbeat(self) -> None:
-        self.last_heartbeat = time.time()
-
-
-# ==========================
-#  MIRRORED INSTANCE GROUPS
-# ==========================
-
-
-@dataclass
-class MirrorGroup:
-    """Group of mirrored instances providing the same logical service.
-
-    Example: ingestion-primary-1 and ingestion-shadow-1
-    """
-
-    name: str
-    primary: Node
-    mirror: Node
-    auto_failover: bool = True
-    health_timeout: float = 10.0  # seconds without heartbeat before failover
-
-    def get_active_node(self) -> Optional[Node]:
-        """Return the node that should currently receive traffic."""
-
-        now = time.time()
-        primary_healthy = (
-            self.primary.status == NodeStatus.ACTIVE
-            and now - self.primary.last_heartbeat <= self.health_timeout
-        )
-
-        if primary_healthy:
-            return self.primary
-
-        # If primary is not healthy and auto_failover enabled, use mirror
-        if self.auto_failover and self.mirror.is_available():
-            if self.mirror.status != NodeStatus.ACTIVE:
-                self.mirror.status = NodeStatus.ACTIVE
-            return self.mirror
-
-        # Last resort: stale primary, but never one that is explicitly DOWN/DRAINING
-        return self.primary if self.primary.is_available() else None
-
-    def mark_primary_down(self) -> None:
-        self.primary.status = NodeStatus.DOWN
-
-    def mark_mirror_down(self) -> None:
-        self.mirror.status = NodeStatus.DOWN
-
-
-# ==========================
-#  KILL SWITCH
-# ==========================
-
-
-class KillSwitchState(enum.Enum):
-    ARMED = "armed"          # Ready but not engaged
-    ENGAGED = "engaged"      # All strategic flows are blocked or rerouted
-    DISARMED = "disarmed"    # Disabled, no control
-
-
-@dataclass
-class KillSwitch:
-    """Global kill switch for Operation Green 22.
-
-    Behavior:
-    - When ENGAGED, all non-admin traffic classes are blocked or go to a null sink.
-    - Optionally routes ADMIN traffic to a hardened admin-only path.
-    """
-
-    state: KillSwitchState = KillSwitchState.ARMED
-    reason: Optional[str] = None
-    engaged_at: Optional[float] = None
-
-    def engage(self, reason: str | None = None) -> None:
-        self.state = KillSwitchState.ENGAGED
-        self.reason = reason
-        self.engaged_at = time.time()
-
-    def disarm(self) -> None:
-        self.state = KillSwitchState.DISARMED
-        self.reason = None
-        self.engaged_at = None
-
-    def arm(self) -> None:
-        self.state = KillSwitchState.ARMED
-        self.reason = None
-        self.engaged_at = None
-
-    def allows(self, traffic_class: TrafficClass) -> bool:
-        """Return True if this traffic class is allowed under current state."""
-
-        if self.state == KillSwitchState.DISARMED:
-            return True
-
-        if self.state == KillSwitchState.ARMED:
-            # Normal rules, nothing special blocked yet
-            return True
-
-        # ENGAGED: allow ADMIN only
-        if self.state == KillSwitchState.ENGAGED:
-            return traffic_class == TrafficClass.ADMIN
-
-        return False
-
-
-# ==========================
-#  BLACK BOX CONTROLLER
-# ==========================
-
-
-@dataclass
-class BlackBoxConfig:
-    """Tuning knobs for the black box hardware optimizer."""
-
-    max_concurrent_flows_per_node: int = 100
-    traffic_weights: Dict[TrafficClass, float] = field(
-        default_factory=lambda: {
-            TrafficClass.MARKET_DATA: 1.0,
-            TrafficClass.SIGNALS: 1.5,
-            TrafficClass.ADMIN: 2.0,
-            TrafficClass.METRICS: 0.5,
-        }
-    )
-
-
-@dataclass
-class BlackBoxMetrics:
-    """Lightweight metrics structure for tracking decisions."""
-
-    routed_requests: int = 0
-    blocked_by_kill_switch: int = 0
-    last_decision_summary: Optional[str] = None
-
-
-class BlackBoxRouter:
-    """Central routing brain for Team Shade Network.
-
-    Responsibilities:
-    - Maintain registry of nodes and mirror groups
-    - Route traffic by class to healthiest/most suitable node
-    - Respect KillSwitch state
-    - Slightly favor stronger hardware (performance_score)
-    - Keep basic metrics for observability
-    """
-
-    def __init__(self, config: Optional[BlackBoxConfig] = None):
-        self.config = config or BlackBoxConfig()
-        self.kill_switch = KillSwitch()
-        self.metrics = BlackBoxMetrics()
-
-        self._nodes: Dict[str, Node] = {}
-        self._mirror_groups: Dict[str, MirrorGroup] = {}
-        self._lock = threading.Lock()
-
-        # Track current load per node ID (approximate)
-        self._node_load: Dict[str, int] = {}
-
-    # ---------- Registry management ----------
-
-    def register_node(self, node: Node) -> None:
-        with self._lock:
-            self._nodes[node.id] = node
-            self._node_load.setdefault(node.id, 0)
-
-    def register_mirror_group(self, group: MirrorGroup) -> None:
-        with self._lock:
-            self._mirror_groups[group.name] = group
-            self._nodes[group.primary.id] = group.primary
-            self._nodes[group.mirror.id] = group.mirror
-            self._node_load.setdefault(group.primary.id, 0)
-            self._node_load.setdefault(group.mirror.id, 0)
-
-    def update_heartbeat(self, node_id: str) -> None:
-        with self._lock:
-            node = self._nodes.get(node_id)
-            if node:
-                node.heartbeat()
-
-    def heartbeat_all(self) -> None:
-        """Beat every node that is not DOWN.
-
-        Nodes here are in-process objects, so nothing else ever refreshes their
-        heartbeat and they would all be treated as dead after a few seconds.
-        Replace with real health pings when nodes become remote.
-        """
-        with self._lock:
-            for node in self._nodes.values():
-                if node.status != NodeStatus.DOWN:
-                    node.heartbeat()
-
-    # ---------- Core routing logic ----------
-
-    def _eligible_nodes_for_role(self, role: NodeRole) -> List[Node]:
-        now = time.time()
-        health_timeout = 30.0
-        nodes = [
-            n for n in self._nodes.values()
-            if n.role == role
-            and n.is_available()
-            and now - n.last_heartbeat <= health_timeout
-        ]
-        return nodes
-
-    def _score_node(
-        self,
-        node: Node,
-        traffic_class: TrafficClass,
-    ) -> float:
-        """Higher score = more preferred."""
-
-        base = node.profile.performance_score
-        weight = self.config.traffic_weights.get(traffic_class, 1.0)
-        load = self._node_load.get(node.id, 0)
-
-        # Penalty for high load relative to capacity
-        capacity = self.config.max_concurrent_flows_per_node
-        load_factor = load / max(capacity, 1)
-
-        return base * weight - load_factor * 2.0
-
-    def _choose_node(
-        self,
-        role: NodeRole,
-        traffic_class: TrafficClass,
-    ) -> Optional[Node]:
-        nodes = self._eligible_nodes_for_role(role)
-        if not nodes:
-            return None
-
-        # Prefer ACTIVE nodes; only spill onto STANDBY if nothing is active
-        nodes = [n for n in nodes if n.status == NodeStatus.ACTIVE] or nodes
-
-        best_node = max(nodes, key=lambda n: self._score_node(n, traffic_class))
-        return best_node
-
-    def route_request(
-        self,
-        *,
-        role: NodeRole,
-        traffic_class: TrafficClass,
-        prefer_group: Optional[str] = None,
-    ) -> Optional[Node]:
-        """Return the Node that should handle this request.
-
-        - Checks KillSwitch
-        - If prefer_group is set and exists, uses mirror group
-        - Otherwise chooses best node by role and score
-        """
-
-        with self._lock:
-            # KillSwitch gate (inside the lock so metrics stay consistent)
-            if not self.kill_switch.allows(traffic_class):
-                self.metrics.blocked_by_kill_switch += 1
-                self.metrics.last_decision_summary = (
-                    f"Blocked {traffic_class.value} due to kill switch state="
-                    f"{self.kill_switch.state.value}"
-                )
-                return None
-
-            chosen: Optional[Node] = None
-
-            # Prefer a specific mirror group if requested
-            if prefer_group and prefer_group in self._mirror_groups:
-                group = self._mirror_groups[prefer_group]
-                chosen = group.get_active_node()
-            else:
-                chosen = self._choose_node(role, traffic_class)
-
-            if chosen is None:
-                self.metrics.last_decision_summary = (
-                    f"No eligible node for role={role.value}"
-                )
-                return None
-
-            # Register synthetic load increment
-            self._node_load[chosen.id] = self._node_load.get(chosen.id, 0) + 1
-            self.metrics.routed_requests += 1
-
-            self.metrics.last_decision_summary = (
-                f"Routed {traffic_class.value} to node={chosen.id}"
-            )
-            return chosen
-
-    def release_node(self, node_id: str) -> None:
-        """Call when a request finishes on a node so load can decay."""
-        with self._lock:
-            cur = self._node_load.get(node_id, 0)
-            if cur > 0:
-                self._node_load[node_id] = cur - 1
-
-    # ---------- Admin utilities ----------
-
-    def engage_kill_switch(self, reason: str | None = None) -> None:
-        self.kill_switch.engage(reason)
-
-    def disarm_kill_switch(self) -> None:
-        self.kill_switch.disarm()
-
-    def arm_kill_switch(self) -> None:
-        self.kill_switch.arm()
-
-    def snapshot_state(self) -> Dict[str, dict]:
-        """Return a JSON-serializable snapshot of current network state."""
-        with self._lock:
-            return {
-                "kill_switch": {
-                    "state": self.kill_switch.state.value,
-                    "reason": self.kill_switch.reason,
-                    "engaged_at": self.kill_switch.engaged_at,
-                },
-                "nodes": {
-                    node_id: {
-                        "role": node.role.value,
-                        "status": node.status.value,
-                        "zone": node.zone,
-                        "labels": node.labels,
-                        "last_heartbeat": node.last_heartbeat,
-                        "load": self._node_load.get(node_id, 0),
-                    }
-                    for node_id, node in self._nodes.items()
-                },
-                "metrics": {
-                    "routed_requests": self.metrics.routed_requests,
-                    "blocked_by_kill_switch": self.metrics.blocked_by_kill_switch,
-                    "last_decision_summary": self.metrics.last_decision_summary,
-                },
-            }
-
-
-# ==========================
-#  TEAM SHADE PRESET SETUP
-# ==========================
-
-
-def _default_profile_small(name: str) -> HardwareProfile:
-    return HardwareProfile(
-        name=name,
-        cpu_cores=2,
-        memory_gb=4,
-        storage_gb=50,
-        network_gbps=1.0,
-        performance_score=1.0,
-    )
-
-
-def _default_profile_medium(name: str) -> HardwareProfile:
-    return HardwareProfile(
-        name=name,
-        cpu_cores=4,
-        memory_gb=8,
-        storage_gb=100,
-        network_gbps=2.5,
-        performance_score=1.7,
-    )
-
-
-def _default_profile_large(name: str) -> HardwareProfile:
-    return HardwareProfile(
-        name=name,
-        cpu_cores=8,
-        memory_gb=16,
-        storage_gb=200,
-        network_gbps=5.0,
-        performance_score=2.5,
-    )
-
-
-@dataclass
-class TeamShadeNetwork:
-    """High-level container for the core black box + nodes.
-
-    This is what you actually instantiate in your app.
-    """
-
-    router: BlackBoxRouter
-    mirror_groups: Dict[str, MirrorGroup]
-
-    @classmethod
-    def bootstrap_default(cls) -> "TeamShadeNetwork":
-        """Bootstrap a default Team Shade layout.
-
-        Layout sketch:
-        - Ingestion: 1 primary + 1 mirror (both medium)
-        - Processor: 1 primary + 1 mirror (large + medium)
-        - Storage: 1 primary (large), 1 mirror (medium)
-        - Edge cache: 2 small nodes (no mirrors, just standalone)
-        - Facade: 1 small node (this will line up with Vercel or similar)
-        """
-
-        router = BlackBoxRouter()
-
-        def new_id(prefix: str) -> str:
-            return f"{prefix}-{uuid.uuid4().hex[:8]}"
-
-        mirror_groups: Dict[str, MirrorGroup] = {}
-
-        # Ingestion group
-        ing_primary = Node(
-            id=new_id("ing-primary"),
-            role=NodeRole.INGESTION,
-            profile=_default_profile_medium("ingestion-primary"),
-            status=NodeStatus.ACTIVE,
-            zone="primary",
-            labels={"tier": "core"},
-        )
-        ing_mirror = Node(
-            id=new_id("ing-shadow"),
-            role=NodeRole.INGESTION,
-            profile=_default_profile_medium("ingestion-shadow"),
-            status=NodeStatus.STANDBY,
-            zone="shadow",
-            labels={"tier": "shadow"},
-        )
-        ing_group = MirrorGroup(
-            name="ingestion-core",
-            primary=ing_primary,
-            mirror=ing_mirror,
-            auto_failover=True,
-            health_timeout=8.0,
-        )
-        router.register_mirror_group(ing_group)
-        mirror_groups[ing_group.name] = ing_group
-
-        # Processor group
-        proc_primary = Node(
-            id=new_id("proc-primary"),
-            role=NodeRole.PROCESSOR,
-            profile=_default_profile_large("processor-primary"),
-            status=NodeStatus.ACTIVE,
-            zone="primary",
-            labels={"tier": "core"},
-        )
-        proc_mirror = Node(
-            id=new_id("proc-shadow"),
-            role=NodeRole.PROCESSOR,
-            profile=_default_profile_medium("processor-shadow"),
-            status=NodeStatus.STANDBY,
-            zone="shadow",
-            labels={"tier": "shadow"},
-        )
-        proc_group = MirrorGroup(
-            name="processor-core",
-            primary=proc_primary,
-            mirror=proc_mirror,
-            auto_failover=True,
-            health_timeout=10.0,
-        )
-        router.register_mirror_group(proc_group)
-        mirror_groups[proc_group.name] = proc_group
-
-        # Storage group
-        storage_primary = Node(
-            id=new_id("stor-primary"),
-            role=NodeRole.STORAGE,
-            profile=_default_profile_large("storage-primary"),
-            status=NodeStatus.ACTIVE,
-            zone="primary",
-            labels={"tier": "core"},
-        )
-        storage_mirror = Node(
-            id=new_id("stor-shadow"),
-            role=NodeRole.STORAGE,
-            profile=_default_profile_medium("storage-shadow"),
-            status=NodeStatus.STANDBY,
-            zone="shadow",
-            labels={"tier": "shadow"},
-        )
-        storage_group = MirrorGroup(
-            name="storage-core",
-            primary=storage_primary,
-            mirror=storage_mirror,
-            auto_failover=True,
-            health_timeout=20.0,
-        )
-        router.register_mirror_group(storage_group)
-        mirror_groups[storage_group.name] = storage_group
-
-        # Edge cache nodes (standalone)
-        edge_a = Node(
-            id=new_id("edge-a"),
-            role=NodeRole.EDGE_CACHE,
-            profile=_default_profile_small("edge-cache-a"),
-            status=NodeStatus.ACTIVE,
-            zone="primary",
-            labels={"tier": "edge"},
-        )
-        edge_b = Node(
-            id=new_id("edge-b"),
-            role=NodeRole.EDGE_CACHE,
-            profile=_default_profile_small("edge-cache-b"),
-            status=NodeStatus.ACTIVE,
-            zone="shadow",
-            labels={"tier": "edge"},
-        )
-        router.register_node(edge_a)
-        router.register_node(edge_b)
-
-        # Facade node (e.g. mapping to Vercel front)
-        facade = Node(
-            id=new_id("facade"),
-            role=NodeRole.FACADE,
-            profile=_default_profile_small("facade"),
-            status=NodeStatus.ACTIVE,
-            zone="primary",
-            labels={"tier": "front"},
-        )
-        router.register_node(facade)
-
-        return cls(router=router, mirror_groups=mirror_groups)
-
-    # Convenience API that the rest of the app will call
-
-    def route_market_data(self, prefer_group: Optional[str] = "ingestion-core") -> Optional[Node]:
-        return self.router.route_request(
-            role=NodeRole.INGESTION,
-            traffic_class=TrafficClass.MARKET_DATA,
-            prefer_group=prefer_group,
-        )
-
-    def route_signal_processing(self, prefer_group: Optional[str] = "processor-core") -> Optional[Node]:
-        return self.router.route_request(
-            role=NodeRole.PROCESSOR,
-            traffic_class=TrafficClass.SIGNALS,
-            prefer_group=prefer_group,
-        )
-
-    def route_admin(self) -> Optional[Node]:
-        # Admin traffic can hit any FACADE or PROCESSOR node depending on how you map it
-        node = self.router.route_request(
-            role=NodeRole.PROCESSOR,
-            traffic_class=TrafficClass.ADMIN,
-        )
-        if node is None:
-            node = self.router.route_request(
-                role=NodeRole.FACADE,
-                traffic_class=TrafficClass.ADMIN,
-            )
-        return node
-
-
-# ==========================
-#  EXAMPLE USAGE (you can remove this in prod)
-# ==========================
-
-if __name__ == "__main__":
-    # Bootstrap Team Shade Network
-    shade = TeamShadeNetwork.bootstrap_default()
-
-    # Route some fake flows to show behavior
-    node_md = shade.route_market_data()
-    node_sig = shade.route_signal_processing()
-    node_admin = shade.route_admin()
-
-    print("Market data node:", node_md.id if node_md else None)
-    print("Signal processor node:", node_sig.id if node_sig else None)
-    print("Admin node:", node_admin.id if node_admin else None)
-
-    # Engage kill switch and show blocking behavior
-    shade.router.engage_kill_switch("Test lockdown")
-    blocked_node = shade.route_market_data()
-    print("After kill switch, market data node:", blocked_node)
-    print("Snapshot:", shade.router.snapshot_state())
-from __future__ import annotations
-
-import asyncio
-import json
-import logging
-import time
-from dataclasses import dataclass, field
-from enum import Enum
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional
-
-import aiohttp
-
-# Import from Section 1 (adjust the path if needed)
-from black_box import (
-    TeamShadeNetwork,
-    NodeRole,
-    TrafficClass,
-)
-
-
-# ==========================
-#  LOGGING SETUP
-# ==========================
-
-logger = logging.getLogger("opg22.ingestion")
-logger.setLevel(logging.INFO)
-
-
-# ==========================
-#  EVENT MODELS
-# ==========================
-
-
-class MarketEventType(str, Enum):
-    TICK = "tick"          # last price, mid price, etc
-    ORDER_BOOK = "order_book"
-    TRADE = "trade"        # individual fills
-
-
-def _normalize_ts(ts: Any) -> float:
-    """Coerce to unix seconds; many exchanges send epoch milliseconds."""
-    value = float(ts)
-    return value / 1000.0 if value > 1e11 else value
-
-
-@dataclass
-class MarketEvent:
-    """Normalized market data event.
-
-    All raw feeds get mapped into this structure or a superset of it.
-    """
-
-    source: str              # e.g. "ws:binance:btcusdt" or "sim:paper_feed"
-    symbol: str              # e.g. "BTCUSDT", "AAPL"
-    event_type: MarketEventType
-    timestamp: float         # unix epoch seconds
-    payload: Dict[str, Any]  # feed-specific content
-
-
-@dataclass
-class InsiderFlowEvent:
-    """Normalized insider-style / custom flow event.
-
-    This is the shape that all those curated signals get mapped into.
-    """
-
-    source: str              # e.g. "api:alpha_stream", "manual:desk_ops"
-    symbol: str
-    direction: str           # "buy" / "sell" / "accumulate" / "distribute" etc
-    confidence: float        # 0.0–1.0
-    note: str = ""
-    timestamp: float = field(default_factory=lambda: time.time())
-    raw: Dict[str, Any] = field(default_factory=dict)  # any extra fields from origin
-
-
-# ==========================
-#  ROUTING ADAPTERS
-# ==========================
-
-
-@dataclass
-class IngestionRouter:
-    """Bridge between raw events and the Black Box.
-
-    This is what actually calls into TeamShadeNetwork and decides which
-    node should get a given event. You can later plug actual queues
-    (Kafka, Redis streams, SQS, etc) behind this if you want.
-    """
-
-    shade: TeamShadeNetwork
-
-    # Callbacks to deliver events once a node has been chosen.
-    # In a real system these would be queue producers or RPC clients.
-    market_data_sink: Callable[[MarketEvent, str], None]
-    insider_flow_sink: Callable[[InsiderFlowEvent, str], None]
-
-    def route_market_event(self, event: MarketEvent) -> None:
-        node = self.shade.route_market_data()
-        if not node:
-            logger.warning("Kill switch or no node. Dropping market event %s", event)
-            return
-
-        logger.debug(
-            "Routing market event for %s to node=%s", event.symbol, node.id
-        )
-        self.market_data_sink(event, node.id)
-        # Release immediately for this simplified model
-        self.shade.router.release_node(node.id)
-
-    def route_insider_event(self, event: InsiderFlowEvent) -> None:
-        node = self.shade.route_signal_processing()
-        if not node:
-            logger.warning("Kill switch or no node. Dropping insider event %s", event)
-            return
-
-        logger.debug(
-            "Routing insider event for %s to node=%s", event.symbol, node.id
-        )
-        self.insider_flow_sink(event, node.id)
-        self.shade.router.release_node(node.id)
-
-
-# ==========================
-#  SIMPLE IN-MEMORY SINKS
-# ==========================
-
-
-class InMemorySink:
-    """Tiny in-memory buffer so you can see events being consumed.
-
-    Replace this later with a message bus, DB writer, etc.
-    """
-
-    def __init__(self, name: str):
-        self.name = name
-        self._items: List[Dict[str, Any]] = []
-
-    def push_market(self, event: MarketEvent, node_id: str) -> None:
-        self._items.append(
-            {
-                "type": "market",
-                "node_id": node_id,
-                "symbol": event.symbol,
-                "event_type": event.event_type.value,
-                "timestamp": event.timestamp,
-                "payload": event.payload,
-            }
-        )
-
-    def push_insider(self, event: InsiderFlowEvent, node_id: str) -> None:
-        self._items.append(
-            {
-                "type": "insider",
-                "node_id": node_id,
-                "symbol": event.symbol,
-                "direction": event.direction,
-                "confidence": event.confidence,
-                "note": event.note,
-                "timestamp": event.timestamp,
-                "raw": event.raw,
-            }
-        )
-
-    def snapshot(self) -> List[Dict[str, Any]]:
-        return list(self._items)
-
-
-# ==========================
-#  WEBSOCKET MARKET FEED HANDLERS
-# ==========================
-
-
-@dataclass
-class WebSocketFeedConfig:
-    name: str
-    url: str
-    subscribe_message: Optional[Dict[str, Any]] = None
-    # Optional heartbeat / ping logic
-    ping_interval: Optional[float] = None
-    ping_payload: Optional[Dict[str, Any]] = None
-
-
-class MarketWebSocketClient:
-    """Generic async WebSocket client for market feeds.
-
-    You can clone/extend this for different exchanges or formats.
-    It yields normalized MarketEvent objects through an async iterator.
-    """
-
-    def __init__(
-        self,
-        config: WebSocketFeedConfig,
-        symbol_mapper: Callable[[Dict[str, Any]], str],
-        event_type_mapper: Callable[[Dict[str, Any]], MarketEventType],
-        payload_mapper: Callable[[Dict[str, Any]], Dict[str, Any]],
-    ) -> None:
-        self.config = config
-        self.symbol_mapper = symbol_mapper
-        self.event_type_mapper = event_type_mapper
-        self.payload_mapper = payload_mapper
-
-    async def _connect(self) -> AsyncIterator[MarketEvent]:
-        async with aiohttp.ClientSession() as session:
-            async with session.ws_connect(self.config.url) as ws:
-                logger.info("Connected WS feed %s -> %s", self.config.name, self.config.url)
-
-                # Subscribe if required
-                if self.config.subscribe_message:
-                    await ws.send_json(self.config.subscribe_message)
-
-                # Optional ping loop
-                async def _ping_loop() -> None:
-                    if not self.config.ping_interval or not self.config.ping_payload:
-                        return
-                    while True:
-                        await asyncio.sleep(self.config.ping_interval)
-                        try:
-                            await ws.send_json(self.config.ping_payload)
-                        except Exception as e:  # noqa: BLE001
-                            logger.warning("Ping failed for %s: %s", self.config.name, e)
-                            break
-
-                ping_task: Optional[asyncio.Task] = None
-                if self.config.ping_interval:
-                    ping_task = asyncio.create_task(_ping_loop())
-
-                try:
-                    async for msg in ws:
-                        if msg.type == aiohttp.WSMsgType.TEXT:
-                            try:
-                                raw = json.loads(msg.data)
-                            except json.JSONDecodeError:
-                                logger.debug("Non-JSON message from %s: %s", self.config.name, msg.data)
-                                continue
-
-                            event = self._to_event(raw)
-                            if event:
-                                yield event
-                        elif msg.type == aiohttp.WSMsgType.ERROR:
-                            logger.error("WS error on %s: %s", self.config.name, msg)
-                            break
-                finally:
-                    if ping_task:
-                        ping_task.cancel()
-
-    def _to_event(self, raw: Dict[str, Any]) -> Optional[MarketEvent]:
-        try:
-            symbol = self.symbol_mapper(raw)
-            event_type = self.event_type_mapper(raw)
-            payload = self.payload_mapper(raw)
-            ts = payload.get("timestamp") or time.time()
-            return MarketEvent(
-                source=f"ws:{self.config.name}:{symbol}",
-                symbol=symbol,
-                event_type=event_type,
-                timestamp=_normalize_ts(ts),
-                payload=payload,
-            )
-        except Exception as e:  # noqa: BLE001
-            logger.warning("Failed to map raw WS message for %s: %s", self.config.name, e)
-            return None
-
-    async def run(self, router: IngestionRouter) -> None:
-        """Run forever, reconnecting on failures."""
-        while True:
-            try:
-                async for event in self._connect():
-                    router.route_market_event(event)
-            except Exception as e:  # noqa: BLE001
-                logger.error("WS feed %s crashed: %s. Reconnecting in 3s", self.config.name, e)
-            else:
-                logger.warning("WS feed %s closed. Reconnecting in 3s", self.config.name)
-            # Always back off, otherwise a clean server-side close = busy reconnect loop
-            await asyncio.sleep(3)
-
-
-# ==========================
-#  INSIDER / API CONNECTORS
-# ==========================
-
-
-@dataclass
-class InsiderAPIConfig:
-    name: str
-    base_url: str
-    api_key: Optional[str] = None
-    poll_interval: float = 5.0
-    # Endpoint paths
-    latest_signals_path: str = "/signals/latest"
-
-
-class InsiderAPIClient:
-    """Polling HTTP client for insider-style flows.
-
-    This is designed to fetch JSON batches from a REST API and
-    normalize them into InsiderFlowEvent objects.
-    """
-
-    def __init__(
-        self,
-        config: InsiderAPIConfig,
-        map_record: Callable[[Dict[str, Any]], InsiderFlowEvent],
-    ) -> None:
-        self.config = config
-        self.map_record = map_record
-        self._last_seen_id: Optional[str] = None
-
-    async def _fetch_latest(self, session: aiohttp.ClientSession) -> List[Dict[str, Any]]:
-        params: Dict[str, Any] = {}
-        headers: Dict[str, str] = {}
-
-        if self.config.api_key:
-            headers["Authorization"] = f"Bearer {self.config.api_key}"
-
-        if self._last_seen_id:
-            params["after_id"] = self._last_seen_id
-
-        url = f"{self.config.base_url}{self.config.latest_signals_path}"
-        async with session.get(url, params=params, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-            resp.raise_for_status()
-            data = await resp.json()
-
-        # Expecting a list of objects; adjust as needed
-        if isinstance(data, dict) and "results" in data:
-            records = data.get("results", [])
-        elif isinstance(data, list):
-            records = data
-        else:
-            logger.warning("Unexpected API payload from %s: %s", self.config.name, data)
-            records = []
-
-        return records
-
-    async def run(self, router: IngestionRouter) -> None:
-        async with aiohttp.ClientSession() as session:
-            while True:
-                try:
-                    records = await self._fetch_latest(session)
-                    for record in records:
-                        # Advance the cursor first so one unmappable record is not refetched forever
-                        if isinstance(record, dict) and "id" in record:
-                            self._last_seen_id = str(record["id"])
-
-                        try:
-                            event = self.map_record(record)
-                        except Exception as e:  # noqa: BLE001
-                            logger.warning("Failed to map insider record from %s: %s", self.config.name, e)
-                            continue
-
-                        router.route_insider_event(event)
-
-                except Exception as e:  # noqa: BLE001
-                    logger.error("Insider API %s error: %s", self.config.name, e)
-
-                await asyncio.sleep(self.config.poll_interval)
-
-
-# ==========================
-#  DEFAULT MAPPERS / DEMO WIRES
-# ==========================
-
-
-# --- Example mappers for a generic candle/ticker feed ---
-
-
-def demo_symbol_mapper(raw: Dict[str, Any]) -> str:
-    # Adjust based on actual feed format
-    return str(raw.get("symbol") or raw.get("s") or "UNKNOWN")
-
-
-def demo_event_type_mapper(raw: Dict[str, Any]) -> MarketEventType:
-    etype = str(raw.get("event_type") or raw.get("e") or "tick").lower()
-    if "book" in etype:
-        return MarketEventType.ORDER_BOOK
-    if "trade" in etype:
-        return MarketEventType.TRADE
-    return MarketEventType.TICK
-
-
-def demo_payload_mapper(raw: Dict[str, Any]) -> Dict[str, Any]:
-    # Just echo with minimal normalization
-    payload = dict(raw)
-    if "timestamp" not in payload:
-        payload["timestamp"] = time.time()
-    return payload
-
-
-# --- Example mapper for insider-style API records ---
-
-
-def demo_insider_mapper(record: Dict[str, Any]) -> InsiderFlowEvent:
-    symbol = str(record.get("symbol") or record.get("ticker") or "UNKNOWN")
-    direction = str(record.get("direction") or record.get("side") or "neutral").lower()
-    confidence_raw = record.get("confidence") or record.get("score") or 0.5
-    try:
-        confidence = float(confidence_raw)
-    except Exception:  # noqa: BLE001
-        confidence = 0.5
-
-    note = record.get("note") or record.get("comment") or ""
-    ts = record.get("timestamp") or time.time()
-
-    return InsiderFlowEvent(
-        source="api:demo_insider",
-        symbol=symbol,
-        direction=direction,
-        confidence=confidence,
-        note=str(note),
-        timestamp=_normalize_ts(ts),
-        raw=record,
-    )
-
-
-# ==========================
-#  BOOTSTRAP / WIRING
-# ==========================
-
-
-@dataclass
-class IngestionStack:
-    """High-level container that wires everything together.
-
-    This is what you instantiate and run from your main app.
-    """
-
-    shade: TeamShadeNetwork
-    router: IngestionRouter
-    market_client: MarketWebSocketClient
-    insider_client: InsiderAPIClient
-
-    async def _heartbeat_loop(self, interval: float = 2.0) -> None:
-        """Keep in-process nodes alive so the router does not fail everything over."""
-        while True:
-            self.shade.router.heartbeat_all()
-            await asyncio.sleep(interval)
-
-    async def run_forever(self) -> None:
-        tasks = [
-            asyncio.create_task(self._heartbeat_loop()),
-            asyncio.create_task(self.market_client.run(self.router)),
-            asyncio.create_task(self.insider_client.run(self.router)),
-        ]
-        await asyncio.gather(*tasks)
-
-
-def bootstrap_ingestion_stack() -> IngestionStack:
-    """Create a default Team Shade + ingestion wiring.
-
-    This assumes Section 1 is in place and uses demo endpoints.
-    Replace URLs and configs with real ones when you hook up to live feeds.
-    """
-
-    # 1) Bring up the core Team Shade network from Section 1
-    shade = TeamShadeNetwork.bootstrap_default()
-
-    # 2) Simple sink (for now just keeps data in memory)
-    sink = InMemorySink(name="core_ingestion_sink")
-
-    ingestion_router = IngestionRouter(
-        shade=shade,
-        market_data_sink=sink.push_market,
-        insider_flow_sink=sink.push_insider,
-    )
-
-    # 3) Demo WebSocket market feed (replace with real URL + subscription)
-    ws_config = WebSocketFeedConfig(
-        name="demo_feed",
-        url="wss://echo.websocket.events",  # placeholder, echo server
-        subscribe_message=None,
-    )
-
-    market_client = MarketWebSocketClient(
-        config=ws_config,
-        symbol_mapper=demo_symbol_mapper,
-        event_type_mapper=demo_event_type_mapper,
-        payload_mapper=demo_payload_mapper,
-    )
-
-    # 4) Demo insider-style API config (replace base_url with your real API)
-    insider_cfg = InsiderAPIConfig(
-        name="demo_insider_api",
-        base_url="https://example.com",  # placeholder
-        latest_signals_path="/api/demo_signals",
-        poll_interval=10.0,
-    )
-
-    insider_client = InsiderAPIClient(
-        config=insider_cfg,
-        map_record=demo_insider_mapper,
-    )
-
-    return IngestionStack(
-        shade=shade,
-        router=ingestion_router,
-        market_client=market_client,
-        insider_client=insider_client,
-    )
-
-
-# ==========================
-#  STANDALONE DEMO / ENTRYPOINT
-# ==========================
-
-
-async def _demo_main() -> None:
-    logging.basicConfig(level=logging.INFO)
-
-    stack = bootstrap_ingestion_stack()
-
-    # Small watcher to print metrics every 15s so you see activity
-    async def metrics_watcher() -> None:
-        while True:
-            snap = stack.shade.router.snapshot_state()
-            logger.info("Metrics snapshot: %s", json.dumps(snap["metrics"]))
-            await asyncio.sleep(15)
-
-    await asyncio.gather(
-        stack.run_forever(),
-        metrics_watcher(),
-    )
-
-
-if __name__ == "__main__":
-    try:
-        asyncio.run(_demo_main())
-    except KeyboardInterrupt:
-        print("Ingestion layer stopped.")
-from __future__ import annotations
-
-import math
-import statistics
-import time
-from dataclasses import dataclass, field
-from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple, Union
-
-from ingestion_layer import MarketEvent, InsiderFlowEvent
-
-
-# ==========================
-#  ENUMS / TYPES
-# ==========================
-
-
-class TrustLevel(str, Enum):
-    LOW = "low"
-    MEDIUM = "medium"
-    HIGH = "high"
-
-
-EventLike = Union[MarketEvent, InsiderFlowEvent]
-
-
-# ==========================
-#  PIPELINE HEALTH & SOURCE REPUTATION
-# ==========================
-
-
-@dataclass
-class SourceReputation:
-    """Reputation scores and health snapshots per source.
-
-    This is where you encode how much you inherently trust a feed.
-    Example base scores:
-    - Core exchange WS: 0.9
-    - Thin / experimental API: 0.6
-    - Manual / human-entered: 0.5
-
-    Final trust blends this with live health metrics.
-    """
-
-    base_score: float = 0.7  # 0–1
-    last_ok_timestamp: float = field(default_factory=lambda: 0.0)
-    error_count: int = 0
-    total_events: int = 0
-
-    def record_ok(self) -> None:
-        self.total_events += 1
-        self.last_ok_timestamp = time.time()
-
-    def record_error(self) -> None:
-        self.total_events += 1
-        self.error_count += 1
-
-    def health_score(self, now: Optional[float] = None) -> float:
-        now = now or time.time()
-        if self.total_events == 0:
-            return self.base_score
-
-        error_rate = self.error_count / max(self.total_events, 1)
-        # Decay trust with error rate
-        score = self.base_score * (1.0 - min(error_rate, 0.9))
-
-        # Time decay if we haven't seen anything recently
-        if self.last_ok_timestamp:
-            age = now - self.last_ok_timestamp
-            if age > 60:  # more than 60s of silence
-                score *= 0.8
-            if age > 300:  # more than 5 minutes
-                score *= 0.5
-
-        return max(0.0, min(1.0, score))
-
-
-@dataclass
-class PipelineHealthSnapshot:
-    """Aggregate view of ingestion / pipeline integrity.
-
-    This represents how healthy the entire data pipeline is.
-    If this is degraded, all stability scores should be capped.
-    """
-
-    last_heartbeat_ts: float = field(default_factory=lambda: time.time())
-    recent_error_burst: int = 0
-    rolling_latency_ms: List[float] = field(default_factory=list)
-
-    def record_heartbeat(self) -> None:
-        self.last_heartbeat_ts = time.time()
-
-    def record_latency(self, latency_ms: float, window: int = 50) -> None:
-        self.rolling_latency_ms.append(latency_ms)
-        if len(self.rolling_latency_ms) > window:
-            self.rolling_latency_ms.pop(0)
-
-    def record_error(self) -> None:
-        self.recent_error_burst += 1
-
-    def decay_errors(self) -> None:
-        # call this on a timer to gradually forget old bursts
-        if self.recent_error_burst > 0:
-            self.recent_error_burst -= 1
-
-    def integrity_score(self) -> float:
-        """Return 0–1 representing overall pipeline integrity."""
-
-        now = time.time()
-        age = now - self.last_heartbeat_ts
-
-        # Start with perfect score
-        score = 1.0
-
-        # Penalize long silence
-        if age > 10:
-            score *= 0.9
-        if age > 30:
-            score *= 0.7
-        if age > 120:
-            score *= 0.4
-
-        # Penalize high latency
-        # quantiles() raises StatisticsError with fewer than 2 points
-        if len(self.rolling_latency_ms) >= 2:
-            p95 = statistics.quantiles(self.rolling_latency_ms, n=100)[94]
-            if p95 > 500:
-                score *= 0.8
-            if p95 > 1000:
-                score *= 0.6
-
-        # Penalize recent error bursts
-        if self.recent_error_burst > 0:
-            score *= max(0.5, 1.0 - self.recent_error_burst * 0.05)
-
-        return max(0.0, min(1.0, score))
-
-
-# ==========================
-#  TRIANGULATION CONTEXT
-# ==========================
-
-
-@dataclass
-class SymbolContext:
-    """Rolling window of activity per symbol used for triangulation."""
-
-    symbol: str
-    market_events: List[MarketEvent] = field(default_factory=list)
-    insider_events: List[InsiderFlowEvent] = field(default_factory=list)
-
-    def add_event(self, event: EventLike, max_len: int = 200) -> None:
-        if isinstance(event, MarketEvent):
-            self.market_events.append(event)
-            if len(self.market_events) > max_len:
-                self.market_events.pop(0)
-        else:
-            self.insider_events.append(event)  # type: ignore[arg-type]
-            if len(self.insider_events) > max_len:
-                self.insider_events.pop(0)
-
-    def recent_alignment_score(self, horizon_sec: float = 60.0) -> float:
-        """Very rough alignment check between insider direction and tape.
-
-        0–1: 0 = no alignment, 1 = strong alignment.
-        This is intentionally simple and can be swapped for something smarter.
-        """
-
-        now = time.time()
-
-        recent_insider = [
-            e for e in self.insider_events if now - e.timestamp <= horizon_sec
-        ]
-        recent_market = [
-            e for e in self.market_events if now - e.timestamp <= horizon_sec
-        ]
-
-        if not recent_insider or not recent_market:
-            return 0.5  # neutral when we have no context
-
-        # Very naive alignment: if insider says "buy" and last market tick
-        # payload shows price uptick, count that as alignment.
-        # You can replace with VWAP, volume spikes, etc.
-        aligned = 0
-        total = 0
-
-        # Grab last tick-like payload
-        last_tick = None
-        for m in reversed(recent_market):
-            if "price" in m.payload or "last" in m.payload:
-                last_tick = m
-                break
-
-        if not last_tick:
-            return 0.6  # weak positive if we at least have tape
-
-        try:
-            price = float(last_tick.payload.get("price") or last_tick.payload.get("last") or 0.0)
-            prev_price = float(last_tick.payload.get("prev_price") or price)
-        except (TypeError, ValueError):
-            return 0.5  # unparseable tick, stay neutral
-        delta = price - prev_price
-
-        for ins in recent_insider:
-            total += 1
-            if ins.direction.startswith("buy") and delta > 0:
-                aligned += 1
-            elif ins.direction.startswith("sell") and delta < 0:
-                aligned += 1
-
-        if total == 0:
-            return 0.5
-
-        ratio = aligned / total
-        # Map [0,1] to [0.2, 1.0] so it's never totally crushing
-        return 0.2 + 0.8 * ratio
-
-
-# ==========================
-#  TRUST RESULT MODEL
-# ==========================
-
-
-@dataclass
-class TrustAssessment:
-    event: EventLike
-    stability_score: float  # 0–100
-    trust_level: TrustLevel
-    reasons: List[str]
-    flagged_for_user: bool
-
-
-# ==========================
-#  TRUST GATE ENGINE
-# ==========================
-
-
-@dataclass
-class TrustGateConfig:
-    min_flag_score: float = 75.0
-    # Weighting of components (must roughly sum to 1.0 but doesn't have to be exact)
-    w_schema: float = 0.25
-    w_source: float = 0.25
-    w_pipeline: float = 0.25
-    w_triangulation: float = 0.25
-
-
-@dataclass
-class TrustGate:
-    """Core engine for trust scoring and noise filtration."""
-
-    config: TrustGateConfig = field(default_factory=TrustGateConfig)
-    sources: Dict[str, SourceReputation] = field(default_factory=dict)
-    pipeline_health: PipelineHealthSnapshot = field(default_factory=PipelineHealthSnapshot)
-    symbols: Dict[str, SymbolContext] = field(default_factory=dict)
-
-    # Optional: store last few assessments for debugging / UI
-    history: List[TrustAssessment] = field(default_factory=list)
-    history_limit: int = 500
-
-    # ---------- Public entry point ----------
-
-    def process_event(self, event: EventLike) -> TrustAssessment:
-        """Main entry: run full validation pipeline on an event."""
-
-        source_key = self._source_key(event)
-        symbol_key = event.symbol
-
-        # Ensure tracking structures exist
-        rep = self.sources.setdefault(source_key, SourceReputation())
-        ctx = self.symbols.setdefault(symbol_key, SymbolContext(symbol=symbol_key))
-
-        # 1) Schema / sanity validation
-        schema_score, schema_reason = self._schema_check(event)
-
-        # 2) Source + pipeline integrity
-        source_score, source_reason = self._source_score(rep)
-        pipeline_score, pipeline_reason = self._pipeline_score()
-
-        # 3) Triangulation (uses historical context)
-        ctx.add_event(event)
-        triang_score, triang_reason = self._triangulation_score(event, ctx)
-
-        # Blend components into final stability score (0–100)
-        composite_0_1 = (
-            self.config.w_schema * schema_score
-            + self.config.w_source * source_score
-            + self.config.w_pipeline * pipeline_score
-            + self.config.w_triangulation * triang_score
-        )
-
-        # Cap by pipeline integrity so a sick pipeline drags everything down
-        composite_0_1 *= pipeline_score
-
-        stability_score = max(0.0, min(1.0, composite_0_1)) * 100.0
-
-        # Determine trust level
-        if stability_score >= 85:
-            level = TrustLevel.HIGH
-        elif stability_score >= 60:
-            level = TrustLevel.MEDIUM
-        else:
-            level = TrustLevel.LOW
-
-        flagged = stability_score >= self.config.min_flag_score
-
-        # Build reasons list
-        reasons = [
-            schema_reason,
-            source_reason,
-            pipeline_reason,
-            triang_reason,
-            f"composite={stability_score:.1f}",
-        ]
-
-        assessment = TrustAssessment(
-            event=event,
-            stability_score=stability_score,
-            trust_level=level,
-            flagged_for_user=flagged,
-            reasons=reasons,
-        )
-
-        # Schema problems count against the source's reputation; clean events count for it
-        if schema_score < 1.0:
-            rep.record_error()
-        else:
-            rep.record_ok()
-
-        # Keep history compact
-        self.history.append(assessment)
-        if len(self.history) > self.history_limit:
-            self.history.pop(0)
-
-        return assessment
-
-    # ---------- Helpers ----------
-
-    @staticmethod
-    def _source_key(event: EventLike) -> str:
-        # MarketEvent has `source` like ws:demo_feed:BTCUSDT
-        # InsiderFlowEvent also has `source`
-        return getattr(event, "source", "unknown")
-
-    def _schema_check(self, event: EventLike) -> Tuple[float, str]:
-        """Basic sanity checks. Return (score 0–1, reason)."""
-
-        issues: List[str] = []
-        score = 1.0
-
-        # Common checks
-        if not getattr(event, "symbol", None):
-            score *= 0.4
-            issues.append("missing_symbol")
-
-        # Specific checks for MarketEvent
-        if isinstance(event, MarketEvent):
-            if not isinstance(event.payload, dict):
-                score *= 0.5
-                issues.append("payload_not_dict")
-
-            ts_age = abs(time.time() - event.timestamp)
-            if ts_age > 5 * 60:
-                score *= 0.7
-                issues.append("stale_market_timestamp")
-
-        # Specific checks for InsiderFlowEvent
-        if isinstance(event, InsiderFlowEvent):
-            if not event.direction:
-                score *= 0.5
-                issues.append("missing_direction")
-
-            if not (0.0 <= event.confidence <= 1.0):
-                # clamp extreme values but penalize
-                score *= 0.5
-                issues.append("confidence_out_of_range")
-
-        reason = (
-            "schema_ok" if not issues else f"schema_penalty:{'|'.join(issues)}"
-        )
-        return (max(0.0, min(1.0, score)), reason)
-
-    def _source_score(self, rep: SourceReputation) -> Tuple[float, str]:
-        score = rep.health_score()
-        reason = f"source_health={score:.2f},base={rep.base_score:.2f},errors={rep.error_count},total={rep.total_events}"
-        return (score, reason)
-
-    def _pipeline_score(self) -> Tuple[float, str]:
-        score = self.pipeline_health.integrity_score()
-        reason = f"pipeline_integrity={score:.2f},errors={self.pipeline_health.recent_error_burst}"
-        return (score, reason)
-
-    def _triangulation_score(
-        self,
-        event: EventLike,
-        ctx: SymbolContext,
-    ) -> Tuple[float, str]:
-        # For now: use context alignment for insider events, neutral for pure tape
-        if isinstance(event, InsiderFlowEvent):
-            align = ctx.recent_alignment_score()
-            conf = max(0.0, min(1.0, event.confidence))  # confidence was previously ignored
-            score = 0.6 * align + 0.4 * conf
-            reason = f"triangulation_insider align={align:.2f},conf={conf:.2f}"
-            return (score, reason)
-
-        # For market events just give a modest positive score by default
-        reason = "triangulation_market_neutral=0.7"
-        return (0.7, reason)
-
-    # ---------- Admin / health update hooks ----------
-
-    def record_pipeline_heartbeat(self) -> None:
-        self.pipeline_health.record_heartbeat()
-
-    def record_pipeline_latency(self, latency_ms: float) -> None:
-        self.pipeline_health.record_latency(latency_ms)
-
-    def record_pipeline_error(self) -> None:
-        self.pipeline_health.record_error()
-
-    def decay_pipeline_errors(self) -> None:
-        self.pipeline_health.decay_errors()
-
-
-# ==========================
-#  SIMPLE FLAG BUFFER FOR UI
-# ==========================
-
-
-@dataclass
-class FlaggedSignal:
-    symbol: str
-    direction: Optional[str]
-    stability_score: float
-    trust_level: TrustLevel
-    note: str
-    timestamp: float
-    raw: Dict[str, Any]
-
-
-@dataclass
-class TrustGateFlagBuffer:
-    """Minimal in-memory buffer of signals that passed the Trust Gate.
-
-    This is what the UI layer can read from for the "Prospect of the day"
-    box, live feed, etc.
-    """
-
-    min_score: float = 75.0
-    buffer: List[FlaggedSignal] = field(default_factory=list)
-    limit: int = 200
-
-    def push(self, assessment: TrustAssessment) -> None:
-        if not assessment.flagged_for_user:
-            return
-
-        ev = assessment.event
-        direction = getattr(ev, "direction", None)
-        note = getattr(ev, "note", "")
-        ts = getattr(ev, "timestamp", time.time())
-
-        raw: Dict[str, Any] = {}
-        if isinstance(ev, InsiderFlowEvent):
-            raw = dict(ev.raw)
-        elif isinstance(ev, MarketEvent):
-            raw = dict(ev.payload)
-
-        item = FlaggedSignal(
-            symbol=ev.symbol,
-            direction=direction,
-            stability_score=assessment.stability_score,
-            trust_level=assessment.trust_level,
-            note=note,
-            timestamp=ts,
-            raw=raw,
-        )
-
-        self.buffer.append(item)
-        self.buffer.sort(key=lambda x: x.stability_score, reverse=True)
-        if len(self.buffer) > self.limit:
-            self.buffer.pop(-1)
-
-    def top_signals(self, n: int = 10) -> List[FlaggedSignal]:
-        return self.buffer[:n]
-
-
-# ==========================
-#  WIRING HELPER
-# ==========================
-
-
-@dataclass
-class TrustGateStack:
-    """Convenience wrapper that glues ingestion -> trust gate -> buffer."""
-
-    gate: TrustGate
-    buffer: TrustGateFlagBuffer
-
-    def handle_event(self, event: EventLike) -> TrustAssessment:
-        assessment = self.gate.process_event(event)
-        self.buffer.push(assessment)
-        return assessment
-from __future__ import annotations
-
-import math
-import statistics
-import time
-from dataclasses import dataclass, field
-from enum import Enum
-from typing import Dict, List, Optional, Tuple
-
-from trust_gate import (
-    TrustAssessment,
-    TrustGateFlagBuffer,
-    FlaggedSignal,
-    TrustLevel,
-)
-
-
-# ==========================
-#  ENUMS / TYPES
-# ==========================
-
-
-class SwanGrade(str, Enum):
-    """Rough classification of outlier strength."""
-
-    NONE = "none"
-    MINOR = "minor"          # noticeable but not regime changing
-    MAJOR = "major"          # large outlier, worth real attention
-    BLACK_SWAN = "black_swan"  # full send, regime-shift candidate
-
-
-@dataclass
-class BlackSwanSignal:
-    """High-level object the UI / strategy engine will consume."""
-
-    symbol: str
-    swan_grade: SwanGrade
-    stability_score: float            # 0–100 from Trust Gate
-    raw_score_z: float                # how extreme vs history
-    volume_z: Optional[float]         # if you later wire volume data in
-    trust_level: TrustLevel
-    timestamp: float
-    reasons: List[str]                # human-readable reasons
-    underlying_flag: Optional[FlaggedSignal] = None
-
-
-# ==========================
-#  PER-SYMBOL HISTORICAL CONTEXT
-# ==========================
-
-
-@dataclass
-class SymbolStats:
-    """Rolling stats per symbol used for outlier detection.
-
-    We track:
-    - stability_score history
-    - basic event frequency (events per minute)
-    - rough recent highs to detect breakouts
-    """
-
-    symbol: str
-    stability_scores: List[float] = field(default_factory=list)
-    timestamps: List[float] = field(default_factory=list)
-
-    # Quick-and-dirty event rate snapshot
-    _rate_window_sec: float = 300.0  # 5 min
-
-    def record(self, assessment: TrustAssessment, max_len: int = 500) -> None:
-        self.stability_scores.append(assessment.stability_score)
-        self.timestamps.append(assessment.event.timestamp)
-
-        if len(self.stability_scores) > max_len:
-            self.stability_scores.pop(0)
-        if len(self.timestamps) > max_len:
-            self.timestamps.pop(0)
-
-    def has_enough_history(self, min_points: int = 30) -> bool:
-        return len(self.stability_scores) >= min_points
-
-    def stability_baseline(self) -> Tuple[Optional[float], Optional[float]]:
-        """Return (mean, std) of stability scores if enough history exists."""
-
-        if not self.has_enough_history():
-            return (None, None)
-
-        mean = statistics.mean(self.stability_scores)
-        std = statistics.pstdev(self.stability_scores) or 1e-6
-        return (mean, std)
-
-    def events_per_minute(self, now: Optional[float] = None) -> float:
-        if not self.timestamps:
-            return 0.0
-        now = now or time.time()
-        cutoff = now - self._rate_window_sec
-        recent = [t for t in self.timestamps if t >= cutoff]
-        if not recent:
-            return 0.0
-        span_sec = max(now - min(recent), 1.0)
-        return len(recent) / (span_sec / 60.0)
-
-
-# ==========================
-#  BLACK SWAN ENGINE CONFIG
-# ==========================
-
-
-@dataclass
-class BlackSwanConfig:
-    """Tuning knobs for the outlier detection.
-
-    You can tweak these thresholds based on how aggressive you want it:
-    - z_major: how many std devs above baseline for "major" outlier
-    - z_black_swan: full send threshold
-    - min_events_per_min: require some liquidity / activity
-    - allow_below_trust_gate: if True, can flag even when stability_score < 75
-    """
-
-    z_major: float = 2.5
-    z_black_swan: float = 3.5
-    min_events_per_min: float = 0.2
-    allow_below_trust_gate: bool = True
-    # Hard floor for completely untrusted noise
-    min_stability_floor: float = 40.0
-    # Floor on the baseline std so a flat history can't make z-scores explode
-    min_std: float = 0.5
-
-
-# ==========================
-#  BLACK SWAN ENGINE
-# ==========================
-
-
-@dataclass
-class BlackSwanEngine:
-    """High-risk, high-reward outlier layer on top of the Trust Gate.
-
-    Usage pattern:
-    - Feed every TrustAssessment into `process_assessment`
-    - It will update per-symbol stats and optionally emit BlackSwanSignal
-    - You can then surface those in a special UI box or strategy queue
-    """
-
-    config: BlackSwanConfig = field(default_factory=BlackSwanConfig)
-    symbols: Dict[str, SymbolStats] = field(default_factory=dict)
-    # Optional live view into the TrustGateFlagBuffer (for cross reference)
-    trust_buffer: Optional[TrustGateFlagBuffer] = None
-
-    # Keep a short list of recently-emitted swans to avoid spam
-    recent_swans: List[BlackSwanSignal] = field(default_factory=list)
-    recent_window_sec: float = 300.0
-
-    def _get_stats(self, symbol: str) -> SymbolStats:
-        if symbol not in self.symbols:
-            self.symbols[symbol] = SymbolStats(symbol=symbol)
-        return self.symbols[symbol]
-
-    # ---------- PUBLIC ENTRY ----------
-
-    def process_assessment(self, assessment: TrustAssessment) -> Optional[BlackSwanSignal]:
-        """Feed in a TrustAssessment.
-
-        Returns a BlackSwanSignal if this event qualifies as a major / black swan
-        outlier, otherwise returns None.
-        """
-
-        symbol = assessment.event.symbol
-        stats = self._get_stats(symbol)
-
-        now = assessment.event.timestamp or time.time()
-
-        # Clean old swans from memory
-        self._prune_recent_swans(now)
-
-        # Baseline must come from PRIOR history only. Including the event being
-        # tested drags the mean up and inflates std, which suppresses its own z-score.
-        mean, std = stats.stability_baseline()
-        stats.record(assessment)
-
-        # Not enough history yet
-        if mean is None or std is None:
-            return None
-        std = max(std, self.config.min_std)
-
-        score = assessment.stability_score
-
-        # Floor: completely untrusted noise is ignored
-        if score < self.config.min_stability_floor:
-            return None
-
-        # z-score vs historical stability
-        z = (score - mean) / std if std > 0 else 0.0
-
-        # Event-rate gate: look for surges in activity as well
-        rate = stats.events_per_minute(now)
-        if rate < self.config.min_events_per_min:
-            # thin tape, skip black swan logic
-            return None
-
-        # Decide swan grade purely on z-score first
-        grade = SwanGrade.NONE
-        if z >= self.config.z_black_swan:
-            grade = SwanGrade.BLACK_SWAN
-        elif z >= self.config.z_major:
-            grade = SwanGrade.MAJOR
-        else:
-            # Not extreme enough vs history
-            return None
-
-        # If Trust Gate did NOT flag this (stability < 75), we may still allow
-        # it to pass if z is extreme and config allows below-trust-gate overrides.
-        gate_flagged = assessment.flagged_for_user
-        if not gate_flagged and not self.config.allow_below_trust_gate:
-            return None
-
-        # Avoid spamming duplicate swans for the same symbol in a short window
-        if self._recent_swan_for_symbol(symbol, now):
-            return None
-
-        # Try to find matching flagged signal from TrustGateFlagBuffer (if provided)
-        underlying_flag = self._find_underlying_flag(symbol, score, now)
-
-        # Build reasons for UI / logs
-        reasons: List[str] = []
-        reasons.append(f"stability={score:.1f},mean={mean:.1f},std={std:.2f},z={z:.2f}")
-        reasons.append(f"event_rate={rate:.2f}_per_min")
-        reasons.append(f"gate_flagged={gate_flagged}")
-        reasons.append(f"grade={grade.value}")
-
-        swan = BlackSwanSignal(
-            symbol=symbol,
-            swan_grade=grade,
-            stability_score=score,
-            raw_score_z=z,
-            volume_z=None,  # hook this up later if you track volume
-            trust_level=assessment.trust_level,
-            timestamp=now,
-            reasons=reasons,
-            underlying_flag=underlying_flag,
-        )
-
-        self.recent_swans.append(swan)
-        return swan
-
-    # ---------- INTERNAL HELPERS ----------
-
-    def _prune_recent_swans(self, now: float) -> None:
-        cutoff = now - self.recent_window_sec
-        self.recent_swans = [s for s in self.recent_swans if s.timestamp >= cutoff]
-
-    def _recent_swan_for_symbol(self, symbol: str, now: float) -> bool:
-        cutoff = now - self.recent_window_sec
-        return any(s.symbol == symbol and s.timestamp >= cutoff for s in self.recent_swans)
-
-    def _find_underlying_flag(
-        self,
-        symbol: str,
-        stability_score: float,
-        now: float,
-        time_tolerance_sec: float = 10.0,
-    ) -> Optional[FlaggedSignal]:
-        """Try to match this assessment to a `FlaggedSignal` from the Trust Gate.
-
-        This is mostly for UI tracing. If the Trust Gate never flagged it,
-        we just return None.
-        """
-
-        if not self.trust_buffer:
-            return None
-
-        # Simple heuristic: look at top signals and see if symbol matches
-        candidates = [f for f in self.trust_buffer.buffer if f.symbol == symbol]
-        if not candidates:
-            return None
-
-        # Choose the closest in timestamp within tolerance
-        best: Optional[FlaggedSignal] = None
-        best_dt = float("inf")
-
-        for item in candidates:
-            dt = abs(now - item.timestamp)
-            if dt <= time_tolerance_sec and dt < best_dt:
-                best = item
-                best_dt = dt
-
-        return best
-
-
-# ==========================
-#  STACK / WIRING LAYER
-# ==========================
-
-
-@dataclass
-class BlackSwanStack:
-    """Helper that glues Trust Gate outputs into the Black Swan engine.
-
-    You can wire this at the very top of your pipeline:
-    - Ingestion -> TrustGateStack -> TrustGateFlagBuffer -> BlackSwanStack
-    """
-
-    engine: BlackSwanEngine
-
-    def handle_assessment(self, assessment: TrustAssessment) -> Optional[BlackSwanSignal]:
-        """Call this right after TrustGateStack.handle_event.
-
-        Returns a BlackSwanSignal if an outlier is detected.
-        """
-
-        return self.engine.process_assessment(assessment)
-
-    def recent_black_swans(self, min_grade: SwanGrade = SwanGrade.MAJOR) -> List[BlackSwanSignal]:
-        """Get recent high-grade swans for UI (e.g. "Moonshot Radar" panel)."""
-
-        out: List[BlackSwanSignal] = []
-        for s in self.engine.recent_swans:
-            if _grade_order(s.swan_grade) >= _grade_order(min_grade):
-                out.append(s)
-        # newest first
-        out.sort(key=lambda s: s.timestamp, reverse=True)
-        return out
-
-
-def _grade_order(grade: SwanGrade) -> int:
-    order = {
-        SwanGrade.NONE: 0,
-        SwanGrade.MINOR: 1,
-        SwanGrade.MAJOR: 2,
-        SwanGrade.BLACK_SWAN: 3,
-    }
-    return order.get(grade, 0)
-
-
-# ==========================
-#  EXAMPLE USAGE (you can delete in prod)
-# ==========================
-
-if __name__ == "__main__":
-    # This is just a tiny demo skeleton. In real usage, you'll be
-    # feeding real TrustAssessment objects from your TrustGateStack.
-    import random
-
-    from trust_gate import TrustGate, TrustGateFlagBuffer, TrustGateStack, InsiderFlowEvent
-
-    gate = TrustGate()
-    buffer = TrustGateFlagBuffer()
-    stack = TrustGateStack(gate=gate, buffer=buffer)
-
-    engine = BlackSwanEngine(trust_buffer=buffer)
-    swan_stack = BlackSwanStack(engine=engine)
-
-    symbol = "BTCUSDT"
-
-    # Seed some "normal" history
-    now = time.time()
-    for i in range(60):
-        ev = InsiderFlowEvent(
-            source="sim:desk",
-            symbol=symbol,
-            direction="buy",
-            confidence=0.6,
-            note="baseline flow",
-            timestamp=now - 600 + i * 10,
-            raw={"sim": True},
-        )
-        assess = stack.handle_event(ev)
-        _ = swan_stack.handle_assessment(assess)
-
-    # Now inject a potential "moonshot" event with a much higher stability
-    big_ev = InsiderFlowEvent(
-        source="sim:desk",
-        symbol=symbol,
-        direction="buy",
-        confidence=0.95,
-        note="massive breakout flow",
-        timestamp=time.time(),
-        raw={"sim": True, "size": "x10"},
-    )
-
-    big_assess = stack.handle_event(big_ev)
-    swan = swan_stack.handle_assessment(big_assess)
-
-    if swan:
-        print("Black Swan detected:")
-        print("symbol:", swan.symbol)
-        print("grade:", swan.swan_grade.value)
-        print("stability:", swan.stability_score)
-        print("z-score:", swan.raw_score_z)
-        print("reasons:", swan.reasons)
-    else:
-        print("No black swan detected.")
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <title>Operation Green 22 – Dashboard</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <style>
-    :root {
-      --bg-main: #050710;
-      --bg-panel: #0c1018;
-      --bg-panel-alt: #101522;
-      --accent: #20ff6b;
-      --accent-soft: #12b857;
-      --danger: #ff4b81;
-      --text-main: #f5f7ff;
-      --text-muted: #7b86a0;
-      --border-subtle: #1e2435;
-      --shadow-soft: 0 0 22px rgba(0, 255, 120, 0.22);
-    }
-
-    * {
-      box-sizing: border-box;
-      margin: 0;
-      padding: 0;
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    }
-
-    body {
-      background: radial-gradient(circle at top, #10172a 0, #02030a 45%, #000 100%);
-      color: var(--text-main);
-      min-height: 100vh;
-      display: flex;
-      align-items: stretch;
-      justify-content: center;
-    }
-
-    /* --------- Global Layout --------- */
-    .app-shell {
-      width: 100%;
-      max-width: 1440px;
-      margin: 0 auto;
-      padding: 12px;
-      display: none; /* shown after login */
-      flex-direction: column;
-      gap: 10px;
-    }
-
-    .shell-row {
-      display: grid;
-      grid-template-columns: 280px minmax(0, 1.4fr) 360px;
-      gap: 10px;
-      align-items: stretch;
-    }
-
-    @media (max-width: 1024px) {
-      .shell-row {
-        grid-template-columns: 1fr;
-      }
-    }
-
-    .panel {
-      background: linear-gradient(145deg, var(--bg-panel), #050814);
-      border-radius: 10px;
-      border: 1px solid var(--border-subtle);
-      box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55), 0 14px 40px rgba(0, 0, 0, 0.75);
-      padding: 10px 12px;
-      position: relative;
-      overflow: hidden;
-    }
-
-    .panel-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 8px;
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      color: var(--text-muted);
-    }
-
-    .panel-header .title {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-    }
-
-    .pill-label {
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 10px;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      background: rgba(32, 255, 107, 0.12);
-      color: var(--accent);
-      border: 1px solid rgba(32, 255, 107, 0.35);
-    }
-
-    .muted {
-      color: var(--text-muted);
-      font-size: 11px;
-    }
-
-    .small-btn {
-      border-radius: 999px;
-      border: 1px solid var(--border-subtle);
-      background: transparent;
-      color: var(--text-muted);
-      padding: 2px 8px;
-      font-size: 10px;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-    }
-
-    .small-btn:hover {
-      border-color: var(--accent-soft);
-      color: var(--accent);
-    }
-
-    /* --------- Login Gate --------- */
-    .login-gate {
-      position: fixed;
-      inset: 0;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      background: radial-gradient(circle at top, #071623 0, #010208 55%, #000 100%);
-      z-index: 999;
-    }
-
-    .login-card {
-      width: 100%;
-      max-width: 420px;
-      padding: 22px 22px 18px;
-      border-radius: 14px;
-      border: 1px solid rgba(32, 255, 107, 0.35);
-      background: radial-gradient(circle at top left, rgba(32, 255, 107, 0.18) 0, #02030b 42%, #000 100%);
-      box-shadow: var(--shadow-soft);
-    }
-
-    .login-heading {
-      font-size: 13px;
-      text-transform: uppercase;
-      letter-spacing: 0.18em;
-      color: var(--accent);
-      margin-bottom: 8px;
-    }
-
-    .login-title-row {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 4px;
-    }
-
-    .login-title {
-      font-size: 20px;
-      font-weight: 600;
-    }
-
-    .login-subtitle {
-      font-size: 11px;
-      color: var(--text-muted);
-    }
-
-    .field-block {
-      margin-top: 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-
-    .field-label {
-      font-size: 11px;
-      color: var(--text-muted);
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-    }
-
-    .text-input {
-      width: 100%;
-      border-radius: 999px;
-      border: 1px solid rgba(55, 65, 81, 0.8);
-      background: rgba(3, 7, 18, 0.9);
-      padding: 7px 12px;
-      font-size: 12px;
-      color: var(--text-main);
-      outline: none;
-    }
-
-    .text-input:focus {
-      border-color: var(--accent);
-      box-shadow: 0 0 0 1px rgba(32, 255, 107, 0.35);
-    }
-
-    .login-btn {
-      width: 100%;
-      margin-top: 14px;
-      border-radius: 999px;
-      border: 1px solid var(--accent-soft);
-      background: radial-gradient(circle at top left, rgba(32, 255, 107, 0.28) 0, #06140d 50%, #010307 100%);
-      color: var(--text-main);
-      font-size: 13px;
-      padding: 9px 0;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-    }
-
-    .login-btn:hover {
-      border-color: var(--accent);
-      box-shadow: 0 0 18px rgba(32, 255, 107, 0.45);
-    }
-
-    .login-note-row {
-      margin-top: 8px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-size: 10px;
-      color: var(--text-muted);
-    }
-
-    .login-error {
-      margin-top: 8px;
-      font-size: 11px;
-      color: var(--danger);
-      min-height: 16px;
-    }
-
-    /* --------- Top Bar --------- */
-    .top-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 8px 10px;
-      border-radius: 10px;
-      background: linear-gradient(90deg, rgba(2, 6, 23, 0.96), rgba(6, 78, 59, 0.28));
-      border: 1px solid #111827;
-    }
-
-    .brand-mark {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .brand-badge {
-      width: 22px;
-      height: 22px;
-      border-radius: 6px;
-      background: radial-gradient(circle at top left, rgba(32, 255, 107, 0.9), #111827 72%);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 11px;
-      font-weight: 700;
-      color: #020617;
-    }
-
-    .brand-text-main {
-      font-size: 14px;
-      font-weight: 600;
-    }
-
-    .brand-text-sub {
-      font-size: 10px;
-      color: var(--text-muted);
-    }
-
-    .top-tabs {
-      display: flex;
-      gap: 6px;
-      font-size: 11px;
-    }
-
-    .top-tab {
-      padding: 4px 10px;
-      border-radius: 999px;
-      border: 1px solid transparent;
-      color: var(--text-muted);
-      cursor: pointer;
-    }
-
-    .top-tab.active {
-      border-color: rgba(32, 255, 107, 0.5);
-      color: var(--accent);
-      background: rgba(5, 46, 22, 0.8);
-    }
-
-    .user-chip {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      padding: 4px 10px;
-      border-radius: 999px;
-      border: 1px solid rgba(31, 41, 55, 0.9);
-      background: rgba(15, 23, 42, 0.9);
-      font-size: 11px;
-    }
-
-    .user-dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 999px;
-      background: var(--accent);
-      box-shadow: 0 0 6px rgba(32, 255, 107, 0.9);
-    }
-
-    /* --------- Left: Flagged Signals Feed --------- */
-    .feed-wrapper {
-      display: flex;
-      flex-direction: column;
-      height: 100%;
-    }
-
-    .feed-toggle {
-      cursor: pointer;
-      font-size: 11px;
-      color: var(--text-muted);
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-    }
-
-    .feed-body {
-      margin-top: 6px;
-      max-height: 520px;
-      overflow-y: auto;
-      padding-right: 4px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      scrollbar-width: thin;
-      scrollbar-color: rgba(55, 65, 81, 0.8) transparent;
-      font-size: 11px;
-    }
-
-    .feed-body::-webkit-scrollbar {
-      width: 6px;
-    }
-
-    .feed-body::-webkit-scrollbar-thumb {
-      background: rgba(55, 65, 81, 0.8);
-      border-radius: 999px;
-    }
-
-    .signal-row {
-      border-radius: 8px;
-      border: 1px solid rgba(31, 41, 55, 0.9);
-      background: linear-gradient(120deg, rgba(15, 23, 42, 0.95), rgba(6, 95, 70, 0.35));
-      padding: 6px 8px;
-      display: grid;
-      grid-template-columns: 1.1fr auto;
-      gap: 4px 8px;
-      align-items: center;
-    }
-
-    .signal-main {
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-    }
-
-    .signal-symbol-row {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-
-    .badge-symbol {
-      font-size: 11px;
-      font-weight: 600;
-    }
-
-    .badge-direction {
-      padding: 1px 7px;
-      border-radius: 999px;
-      font-size: 10px;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      border: 1px solid rgba(32, 255, 107, 0.6);
-      color: var(--accent);
-    }
-
-    .badge-direction.sell {
-      border-color: rgba(248, 113, 113, 0.7);
-      color: #fecaca;
-    }
-
-    .signal-note {
-      color: var(--text-muted);
-    }
-
-    .signal-meta {
-      color: var(--text-muted);
-      font-size: 10px;
-    }
-
-    /* Confidence gauge */
-    .confidence {
-      display: flex;
-      flex-direction: column;
-      align-items: flex-end;
-      gap: 2px;
-      font-size: 10px;
-    }
-
-    .confidence-bar-shell {
-      width: 90px;
-      height: 6px;
-      border-radius: 999px;
-      background: rgba(15, 23, 42, 0.9);
-      overflow: hidden;
-      border: 1px solid rgba(31, 41, 55, 0.9);
-    }
-
-    .confidence-bar-fill {
-      height: 100%;
-      border-radius: inherit;
-      background: linear-gradient(90deg, #22c55e, #4ade80, #a3e635);
-      width: 0;
-      transition: width 0.3s ease-out;
-    }
-
-    .confidence-label {
-      color: var(--text-muted);
-    }
-
-    /* --------- Center: Charts / activity placeholder --------- */
-    .chart-stack {
-      display: grid;
-      grid-template-rows: minmax(120px, 1.1fr) minmax(80px, 0.9fr) auto;
-      gap: 8px;
-      height: 100%;
-    }
-
-    .chart-box {
-      background: radial-gradient(circle at top, rgba(15, 23, 42, 0.9), #020617 70%);
-      border-radius: 10px;
-      border: 1px solid var(--border-subtle);
-      padding: 8px 9px 6px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      position: relative;
-      overflow: hidden;
-    }
-
-    .chart-header-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-size: 11px;
-      color: var(--text-muted);
-    }
-
-    .chart-grid {
-      flex: 1;
-      border-radius: 8px;
-      border: 1px dashed rgba(55, 65, 81, 0.6);
-      position: relative;
-      overflow: hidden;
-    }
-
-    .chart-fake-line {
-      position: absolute;
-      inset: 4px 6px 6px;
-      border-radius: 6px;
-      background-image: linear-gradient(120deg, rgba(32, 255, 107, 0.6), rgba(34, 197, 94, 0.2));
-      opacity: 0.5;
-      mix-blend-mode: screen;
-      filter: blur(1px);
-    }
-
-    .ticker-strip {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 4px;
-      font-size: 10px;
-      color: var(--text-muted);
-    }
-
-    .ticker-item {
-      padding: 2px 6px;
-      border-radius: 999px;
-      background: rgba(15, 23, 42, 0.8);
-    }
-
-    /* --------- Right: Top Tier + Moonshot + Calculator --------- */
-    .right-stack {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      height: 100%;
-    }
-
-    .top-tier-list {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      font-size: 11px;
-    }
-
-    .deal-card {
-      border-radius: 8px;
-      border: 1px solid rgba(55, 65, 81, 0.9);
-      background: linear-gradient(130deg, rgba(6, 95, 70, 0.45), rgba(15, 23, 42, 0.96));
-      padding: 6px 8px;
-      display: grid;
-      grid-template-columns: 1.2fr auto;
-      gap: 4px 6px;
-      align-items: center;
-    }
-
-    .deal-main {
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-    }
-
-    .deal-symbol-row {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-
-    .deal-symbol {
-      font-weight: 600;
-      font-size: 12px;
-    }
-
-    .deal-tier-badge {
-      padding: 1px 7px;
-      border-radius: 999px;
-      font-size: 10px;
-      border: 1px solid rgba(190, 242, 100, 0.7);
-      color: #bef264;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-    }
-
-    .deal-note {
-      color: var(--text-muted);
-    }
-
-    .mini-spark {
-      width: 70px;
-      height: 24px;
-      border-radius: 999px;
-      background: radial-gradient(circle at bottom, rgba(32, 255, 107, 0.7), transparent 55%);
-      border: 1px solid rgba(55, 65, 81, 0.75);
-      opacity: 0.9;
-    }
-
-    .moonshot-list {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      font-size: 11px;
-    }
-
-    .moonshot-card {
-      border-radius: 8px;
-      border: 1px solid rgba(94, 234, 212, 0.7);
-      background: radial-gradient(circle at top right, rgba(45, 212, 191, 0.3), rgba(15, 23, 42, 0.96));
-      padding: 6px 8px;
-      display: grid;
-      grid-template-columns: 1.2fr auto;
-      gap: 4px 6px;
-      align-items: center;
-    }
-
-    .moonshot-label {
-      font-size: 10px;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      color: rgba(94, 234, 212, 0.95);
-    }
-
-    .swan-grade-tag {
-      padding: 1px 7px;
-      border-radius: 999px;
-      font-size: 10px;
-      border: 1px solid rgba(248, 250, 252, 0.45);
-      color: #e5e7eb;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-    }
-
-    .swan-grade-tag.major {
-      border-color: rgba(251, 146, 60, 0.9);
-      color: #fed7aa;
-    }
-
-    .swan-grade-tag.black_swan {
-      border-color: rgba(248, 113, 113, 0.95);
-      color: #fecaca;
-    }
-
-    /* Calculator */
-    .calc-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 6px;
-      font-size: 11px;
-    }
-
-    .calc-field label {
-      display: block;
-      margin-bottom: 2px;
-      color: var(--text-muted);
-    }
-
-    .calc-input {
-      width: 100%;
-      border-radius: 6px;
-      border: 1px solid rgba(55, 65, 81, 0.9);
-      background: rgba(15, 23, 42, 0.9);
-      padding: 4px 6px;
-      font-size: 11px;
-      color: var(--text-main);
-      outline: none;
-    }
-
-    .calc-input:focus {
-      border-color: var(--accent-soft);
-    }
-
-    .calc-output {
-      margin-top: 6px;
-      padding: 6px 7px;
-      border-radius: 8px;
-      border: 1px dashed rgba(75, 85, 99, 0.9);
-      font-size: 11px;
-      color: var(--text-muted);
-    }
-
-    .calc-output strong {
-      color: var(--accent);
-    }
-
-    .calc-slider-row {
-      margin-top: 4px;
-      font-size: 10px;
-      color: var(--text-muted);
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-
-    .calc-slider-row input[type="range"] {
-      flex: 1;
-    }
-  </style>
+<meta charset="UTF-8" />
+<title>Operation Green 22 – Live Dashboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<style>
+  :root {
+    --bg-panel: #0c1018;
+    --accent: #20ff6b;
+    --accent-soft: #12b857;
+    --danger: #ff4b81;
+    --up: #22c55e;
+    --down: #ff4b81;
+    --warn: #fbbf24;
+    --violet: #a78bfa;
+    --text-main: #f5f7ff;
+    --text-muted: #7b86a0;
+    --border-subtle: #1e2435;
+    --shadow-soft: 0 0 22px rgba(0, 255, 120, 0.22);
+  }
+  html { -webkit-text-size-adjust: 100%; }
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  body {
+    background: radial-gradient(circle at top, #10172a 0, #02030a 45%, #000 100%);
+    background-attachment: fixed;
+    color: var(--text-main);
+    min-height: 100vh;
+    display: flex;
+    justify-content: center;
+  }
+  button { font: inherit; color: inherit; }
+
+  /* ---------- Layout ---------- */
+  .app-shell { width: 100%; max-width: 1440px; margin: 0 auto; padding: 12px; display: none; flex-direction: column; gap: 10px; }
+  .shell-row { display: grid; grid-template-columns: 300px minmax(0, 1.5fr) 360px; gap: 10px; align-items: start; scroll-margin-top: 8px; }
+  .center-col, .right-stack { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+  @media (max-width: 1100px) {
+    .shell-row { grid-template-columns: 1fr; }
+    .center-col { order: -1; }
+  }
+  .panel {
+    background: linear-gradient(145deg, var(--bg-panel), #050814);
+    border-radius: 10px; border: 1px solid var(--border-subtle);
+    box-shadow: 0 0 0 1px rgba(0,0,0,.55), 0 14px 40px rgba(0,0,0,.75);
+    padding: 10px 12px; position: relative; overflow: hidden; scroll-margin-top: 8px;
+  }
+  .panel.flash { border-color: rgba(32,255,107,.7); }
+  .panel-header {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px;
+    font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--text-muted);
+  }
+  .panel-header .title { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .pill-label {
+    padding: 2px 8px; border-radius: 999px; font-size: 10px; text-transform: uppercase; letter-spacing: .08em;
+    background: rgba(32,255,107,.12); color: var(--accent); border: 1px solid rgba(32,255,107,.35); white-space: nowrap;
+  }
+  .muted { color: var(--text-muted); font-size: 11px; }
+  .small-btn {
+    border-radius: 999px; border: 1px solid var(--border-subtle); background: transparent; color: var(--text-muted);
+    padding: 2px 8px; font-size: 10px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+  }
+  .small-btn:hover { border-color: var(--accent-soft); color: var(--accent); }
+  .panel-header > .muted { white-space: nowrap; }
+  .empty { color: var(--text-muted); font-size: 11px; padding: 10px 4px; line-height: 1.5; }
+
+  /* ---------- Login ---------- */
+  .login-gate { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px;
+    background: radial-gradient(circle at top, #071623 0, #010208 55%, #000 100%); z-index: 999; }
+  .login-card { width: 100%; max-width: 420px; padding: 22px 22px 18px; border-radius: 14px; border: 1px solid rgba(32,255,107,.35);
+    background: radial-gradient(circle at top left, rgba(32,255,107,.18) 0, #02030b 42%, #000 100%); box-shadow: var(--shadow-soft); }
+  .login-heading { font-size: 13px; text-transform: uppercase; letter-spacing: .18em; color: var(--accent); margin-bottom: 8px; }
+  .login-title-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 4px; }
+  .login-title { font-size: 20px; font-weight: 600; }
+  .login-subtitle { font-size: 11px; color: var(--text-muted); }
+  .field-block { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .field-label { font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .08em; }
+  .text-input { width: 100%; border-radius: 999px; border: 1px solid rgba(55,65,81,.8); background: rgba(3,7,18,.9);
+    padding: 8px 14px; font-size: 16px; color: var(--text-main); outline: none; }
+  .text-input:focus { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(32,255,107,.35); }
+  .login-btn { width: 100%; margin-top: 14px; border-radius: 999px; border: 1px solid var(--accent-soft);
+    background: radial-gradient(circle at top left, rgba(32,255,107,.28) 0, #06140d 50%, #010307 100%);
+    color: var(--text-main); font-size: 13px; padding: 10px 0; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+  .login-btn:hover { border-color: var(--accent); box-shadow: 0 0 18px rgba(32,255,107,.45); }
+  .login-note-row { margin-top: 8px; font-size: 10px; color: var(--text-muted); }
+  .login-error { margin-top: 8px; font-size: 11px; color: var(--danger); min-height: 16px; }
+
+  /* ---------- Top bar ---------- */
+  .top-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 10px;
+    border-radius: 10px; background: linear-gradient(90deg, rgba(2,6,23,.96), rgba(6,78,59,.28)); border: 1px solid #111827; }
+  .brand-mark { display: flex; align-items: center; gap: 8px; }
+  .brand-badge { width: 26px; height: 26px; flex: none; border-radius: 6px; background: radial-gradient(circle at top left, rgba(32,255,107,.9), #111827 72%);
+    display: flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 700; color: #020617; }
+  .brand-text-main { font-size: 14px; font-weight: 600; white-space: nowrap; }
+  .brand-text-sub { font-size: 10px; color: var(--text-muted); }
+  .top-tabs { display: flex; gap: 6px; font-size: 11px; overflow-x: auto; max-width: 100%; scrollbar-width: none; }
+  .top-tabs::-webkit-scrollbar { display: none; }
+  .top-tab { background: transparent; font-size: 11px; padding: 5px 11px; border-radius: 999px; border: 1px solid transparent;
+    color: var(--text-muted); cursor: pointer; white-space: nowrap; -webkit-appearance: none; appearance: none; }
+  .top-tab.active { border-color: rgba(32,255,107,.5); color: var(--accent); background: rgba(5,46,22,.8); }
+  .top-right { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .user-chip, .status-chip { display: flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+    border: 1px solid rgba(31,41,55,.9); background: rgba(15,23,42,.9); font-size: 11px; white-space: nowrap; }
+  .user-dot, .status-chip .dot { width: 7px; height: 7px; border-radius: 999px; background: var(--accent); box-shadow: 0 0 6px rgba(32,255,107,.9); }
+  .status-chip .dot.warn { background: var(--warn); box-shadow: 0 0 6px rgba(251,191,36,.9); animation: blink 1s infinite; }
+  .status-chip .dot.sim { background: var(--violet); box-shadow: 0 0 6px rgba(167,139,250,.9); }
+  .status-chip .dot.live { animation: pulse 2s infinite; }
+  @keyframes blink { 50% { opacity: .35; } }
+  @keyframes pulse { 50% { box-shadow: 0 0 12px rgba(32,255,107,1); } }
+
+  /* ---------- Feed ---------- */
+  .feed-body { max-height: 560px; overflow-y: auto; padding-right: 4px; display: flex; flex-direction: column; gap: 6px;
+    scrollbar-width: thin; scrollbar-color: rgba(55,65,81,.8) transparent; font-size: 11px; }
+  @media (max-width: 1100px) { .feed-body { max-height: 380px; } }
+  .signal-row, .deal-card, .moonshot-card { cursor: pointer; }
+  .signal-row { border-radius: 8px; border: 1px solid rgba(31,41,55,.9); background: linear-gradient(120deg, rgba(15,23,42,.95), rgba(6,95,70,.35));
+    padding: 6px 8px; display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; align-items: center; }
+  .signal-row.sellrow { background: linear-gradient(120deg, rgba(15,23,42,.95), rgba(127,29,29,.30)); }
+  .signal-row.fresh, .deal-card.fresh, .moonshot-card.fresh { animation: pop 1.8s ease-out; }
+  @keyframes pop { from { box-shadow: 0 0 0 1px var(--accent), 0 0 16px rgba(32,255,107,.5); } to { box-shadow: none; } }
+  .signal-main, .deal-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .signal-symbol-row, .deal-symbol-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .badge-symbol { font-size: 12px; font-weight: 600; }
+  .badge-direction { padding: 1px 7px; border-radius: 999px; font-size: 10px; text-transform: uppercase; letter-spacing: .06em;
+    border: 1px solid rgba(32,255,107,.6); color: var(--accent); }
+  .badge-direction.sell { border-color: rgba(248,113,113,.7); color: #fecaca; }
+  .sim-tag { font-size: 9px; padding: 0 5px; border-radius: 4px; border: 1px solid rgba(167,139,250,.6); color: var(--violet); }
+  .signal-note, .deal-note { color: var(--text-muted); }
+  .signal-meta { color: var(--text-muted); font-size: 10px; }
+  .confidence { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; font-size: 10px; }
+  .confidence-bar-shell { width: 80px; height: 6px; border-radius: 999px; background: rgba(15,23,42,.9); overflow: hidden; border: 1px solid rgba(31,41,55,.9); }
+  .confidence-bar-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #22c55e, #4ade80, #a3e635); }
+  .confidence-label { color: var(--text-muted); white-space: nowrap; }
+
+  /* ---------- Chart ---------- */
+  .sym-tabs { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; scrollbar-width: none; }
+  .sym-tabs::-webkit-scrollbar { display: none; }
+  .sym-tab { background: rgba(15,23,42,.8); border: 1px solid var(--border-subtle); color: var(--text-muted); border-radius: 999px;
+    padding: 5px 10px; font-size: 11px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; white-space: nowrap; -webkit-appearance: none; appearance: none; }
+  .sym-tab.active { border-color: rgba(32,255,107,.6); color: var(--accent); background: rgba(5,46,22,.8); }
+  .sym-tab .chg { font-variant-numeric: tabular-nums; }
+  .up { color: var(--up); } .down { color: var(--down); }
+  .price-row { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin: 8px 0 6px; }
+  .big-price { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; transition: color .3s; }
+  .chart-wrap { position: relative; height: 340px; border: 1px solid var(--border-subtle); border-radius: 8px;
+    background: radial-gradient(circle at top, rgba(15,23,42,.9), #020617 70%); overflow: hidden; }
+  @media (max-width: 640px) { .chart-wrap { height: 270px; } }
+  .chart-wrap canvas { width: 100%; height: 100%; display: block; }
+  .feed-note { margin-top: 6px; font-size: 10px; color: var(--violet); min-height: 14px; }
+
+  .heat-strip { display: flex; flex-wrap: wrap; gap: 5px; font-size: 10px; }
+  .heat-chip { padding: 3px 8px; border-radius: 999px; background: rgba(15,23,42,.8); border: 1px solid rgba(31,41,55,.9);
+    color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .heat-chip.warm { border-color: rgba(251,191,36,.6); color: #fde68a; }
+  .heat-chip.hot { border-color: rgba(248,113,113,.8); color: #fecaca; background: rgba(127,29,29,.25); }
+
+  .log-body { max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; font-size: 11px; font-variant-numeric: tabular-nums; scrollbar-width: thin; }
+  .log-row { display: grid; grid-template-columns: 62px 56px 40px 1fr auto; gap: 6px; padding: 3px 4px; border-bottom: 1px solid rgba(31,41,55,.6); color: var(--text-muted); align-items: center; }
+  .log-row b { color: var(--text-main); font-weight: 600; }
+
+  /* ---------- Right column ---------- */
+  .top-tier-list, .moonshot-list { display: flex; flex-direction: column; gap: 6px; font-size: 11px; }
+  .deal-card { border-radius: 8px; border: 1px solid rgba(55,65,81,.9); background: linear-gradient(130deg, rgba(6,95,70,.45), rgba(15,23,42,.96));
+    padding: 6px 8px; display: grid; grid-template-columns: 1fr auto; gap: 4px 6px; align-items: center; }
+  .deal-symbol { font-weight: 600; font-size: 12px; }
+  .deal-tier-badge { padding: 1px 7px; border-radius: 999px; font-size: 10px; border: 1px solid rgba(190,242,100,.7); color: #bef264; text-transform: uppercase; letter-spacing: .06em; }
+  .spark-box { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
+  .spark-box svg { width: 76px; height: 26px; display: block; }
+  .spark-box .pct { font-size: 10px; font-variant-numeric: tabular-nums; }
+  .moonshot-card { border-radius: 8px; border: 1px solid rgba(94,234,212,.7); background: radial-gradient(circle at top right, rgba(45,212,191,.3), rgba(15,23,42,.96));
+    padding: 6px 8px; display: grid; grid-template-columns: 1fr auto; gap: 4px 6px; align-items: center; }
+  .moonshot-label { font-size: 10px; text-transform: uppercase; letter-spacing: .08em; color: rgba(94,234,212,.95); }
+  .swan-grade-tag { padding: 1px 7px; border-radius: 999px; font-size: 10px; border: 1px solid rgba(248,250,252,.45); color: #e5e7eb; text-transform: uppercase; letter-spacing: .08em; white-space: nowrap; }
+  .swan-grade-tag.major { border-color: rgba(251,146,60,.9); color: #fed7aa; }
+  .swan-grade-tag.black_swan { border-color: rgba(248,113,113,.95); color: #fecaca; }
+
+  .calc-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; font-size: 11px; }
+  .calc-field label { display: block; margin-bottom: 2px; color: var(--text-muted); }
+  .calc-input { width: 100%; border-radius: 6px; border: 1px solid rgba(55,65,81,.9); background: rgba(15,23,42,.9); padding: 6px 7px; font-size: 16px; color: var(--text-main); outline: none; }
+  @media (min-width: 641px) { .calc-input { font-size: 12px; padding: 4px 6px; } }
+  .calc-input:focus { border-color: var(--accent-soft); }
+  .calc-btn-row { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .calc-btn { flex: 1; min-width: 90px; border-radius: 8px; border: 1px solid rgba(55,65,81,.9); background: rgba(15,23,42,.9); color: var(--text-main);
+    font-size: 11px; padding: 6px 8px; cursor: pointer; }
+  .calc-btn.long { border-color: rgba(34,197,94,.6); color: #86efac; }
+  .calc-btn.short { border-color: rgba(248,113,113,.6); color: #fecaca; }
+  .calc-slider-row { margin-top: 8px; font-size: 10px; color: var(--text-muted); display: flex; align-items: center; gap: 6px; }
+  .calc-slider-row input[type="range"] { flex: 1; }
+  .calc-output { margin-top: 8px; padding: 7px 8px; border-radius: 8px; border: 1px dashed rgba(75,85,99,.9); font-size: 11px; color: var(--text-muted); line-height: 1.55; font-variant-numeric: tabular-nums; }
+  .calc-output strong { color: var(--accent); }
+  .calc-output .row { display: flex; justify-content: space-between; gap: 8px; }
+  .calc-output .warnline { color: var(--warn); margin-top: 3px; }
+</style>
 </head>
 <body>
-  <!-- Login Gate -->
-  <div class="login-gate" id="loginGate">
-    <div class="login-card">
-      <div class="login-heading">Shadow access channel</div>
-      <div class="login-title-row">
-        <div>
-          <div class="login-title">Operation Green 22</div>
-          <div class="login-subtitle">Admin console lockscreen</div>
-        </div>
-        <div class="pill-label">Verified node</div>
+
+<!-- ================= Login ================= -->
+<div class="login-gate" id="loginGate">
+  <div class="login-card">
+    <div class="login-heading">Shadow access channel</div>
+    <div class="login-title-row">
+      <div>
+        <div class="login-title">Operation Green 22</div>
+        <div class="login-subtitle">Admin console lockscreen</div>
       </div>
-
-  <div class="field-block">
-    <label class="field-label" for="loginUser">Username</label>
-    <input id="loginUser" class="text-input" type="text" autocomplete="off" placeholder="Username" />
+      <div class="pill-label">Verified node</div>
+    </div>
+    <div class="field-block">
+      <label class="field-label" for="loginUser">Username</label>
+      <input id="loginUser" class="text-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Username" />
+    </div>
+    <div class="field-block">
+      <label class="field-label" for="loginPass">Access code</label>
+      <input id="loginPass" class="text-input" type="password" autocomplete="off" placeholder="••••" />
+    </div>
+    <button class="login-btn" id="loginBtn"><span>Unlock console</span></button>
+    <div class="login-note-row"><span>Authorized operators only</span></div>
+    <div class="login-error" id="loginError"></div>
   </div>
-
-  <div class="field-block">
-    <label class="field-label" for="loginPass">Access code</label>
-    <input id="loginPass" class="text-input" type="password" autocomplete="off" placeholder="••••" />
-  </div>
-
-  <button class="login-btn" id="loginBtn">
-    <span>Unlock console</span>
-    <span style="font-size: 10px; color: var(--accent);">G22‑ADMIN</span>
-  </button>
-
-  <div class="login-note-row">
-    <span>Node: Private · Dark mode only</span>
-    <span>Authorized operators only</span>
-  </div>
-
-  <div class="login-error" id="loginError"></div>
 </div>
 
-  </div>
-  <!-- Main App Shell -->
-  <div class="app-shell" id="appShell">
-    <header class="top-bar">
-      <div class="brand-mark">
-        <div class="brand-badge">G22</div>
-        <div>
-          <div class="brand-text-main">Operation Green 22</div>
-          <div class="brand-text-sub">Live signal hub · Dark pool edition</div>
-        </div>
+<!-- ================= App ================= -->
+<div class="app-shell" id="appShell">
+  <header class="top-bar">
+    <div class="brand-mark">
+      <div class="brand-badge">G22</div>
+      <div>
+        <div class="brand-text-main">Operation Green 22</div>
+        <div class="brand-text-sub">Live signal hub · 24/7 tape</div>
       </div>
-
-  <nav class="top-tabs">
-    <button class="top-tab active">Dashboard</button>
-    <button class="top-tab">Prospects</button>
-    <button class="top-tab">Moonshot Radar</button>
-    <button class="top-tab">Archive</button>
-  </nav>
-
-  <div class="user-chip">
-    <div class="user-dot"></div>
-    <span>Operator</span>
-  </div>
-</header>
-
-<div class="shell-row">
-  <!-- Left: Flagged Signals Feed -->
-  <section class="panel feed-wrapper">
-    <div class="panel-header">
-      <div class="title">
-        <span class="pill-label">Flagged signals</span>
-      </div>
-      <button class="feed-toggle small-btn" id="feedToggle">
-        <span id="feedToggleIcon">▾</span>
-        <span>Hide feed</span>
-      </button>
     </div>
-
-    <div class="feed-body" id="feedBody">
-      <!-- JS will populate real rows. Placeholder rows for now. -->
+    <nav class="top-tabs" id="topTabs">
+      <button class="top-tab active" data-target="topAnchor">Dashboard</button>
+      <button class="top-tab" data-target="panelFlagged">Prospects</button>
+      <button class="top-tab" data-target="panelMoon">Moonshot Radar</button>
+      <button class="top-tab" data-target="panelLog">Archive</button>
+    </nav>
+    <div class="top-right">
+      <div class="status-chip"><span class="dot warn" id="statusDot"></span><span id="statusText">CONNECTING…</span></div>
+      <div class="user-chip"><div class="user-dot"></div><span>Operator</span></div>
     </div>
-  </section>
+  </header>
 
-  <!-- Center: Charts / Activity -->
-  <section class="panel">
-    <div class="chart-stack">
-      <div class="chart-box">
-        <div class="chart-header-row">
-          <span class="muted">Market overview · 1m tape</span>
-          <span class="muted">Simulated data preview</span>
-        </div>
-        <div class="chart-grid">
-          <div class="chart-fake-line" id="chartGlow"></div>
-        </div>
+  <div class="shell-row" id="topAnchor">
+
+    <!-- Left: flagged feed -->
+    <section class="panel" id="panelFlagged">
+      <div class="panel-header">
+        <div class="title"><span class="pill-label">Flagged signals</span><span class="muted" id="flaggedCount">0</span></div>
+        <button class="small-btn" id="feedToggle"><span id="feedToggleIcon">▾</span><span>Hide feed</span></button>
       </div>
+      <div class="feed-body" id="feedBody"></div>
+    </section>
 
-      <div class="chart-box">
-        <div class="chart-header-row">
-          <span class="muted">Live flow snapshot</span>
+    <!-- Center -->
+    <div class="center-col">
+      <section class="panel" id="panelChart">
+        <div class="panel-header">
+          <div class="title"><span class="pill-label">Market overview</span><span class="muted">1m candles · 24/7</span></div>
+          <span class="muted" id="clock">UTC --:--:--</span>
+        </div>
+        <div class="sym-tabs" id="symTabs"></div>
+        <div class="price-row">
+          <span class="big-price" id="bigPrice">–</span>
+          <span id="bigChg" class="muted">–</span>
+          <span class="muted" id="hiLo"></span>
+        </div>
+        <div class="chart-wrap"><canvas id="chartCanvas"></canvas></div>
+        <div class="feed-note" id="feedNote"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <div class="title"><span class="pill-label">Live flow snapshot</span><span class="muted">move σ · volume σ</span></div>
           <span class="muted" id="flowCount">0 flagged / 0 moonshots</span>
         </div>
-        <div class="ticker-strip" id="tickerStrip"></div>
-      </div>
+        <div class="heat-strip" id="heatStrip"></div>
+      </section>
 
-      <div class="chart-box">
-        <div class="chart-header-row">
-          <span class="muted">Recent notes</span>
-          <span class="muted">Trust Gate · Black Swan overlay</span>
+      <section class="panel" id="panelLog">
+        <div class="panel-header">
+          <div class="title"><span class="pill-label">Archive</span><span class="muted">Every signal this session</span></div>
+          <span class="muted" id="logCount">0</span>
         </div>
-        <div class="muted" style="font-size: 11px; line-height: 1.4;">
-          This view mirrors your Trust Gate output and Black Swan engine.
-          High stability scores flow into Top Tier. Extreme outliers pierce into Moonshot Radar.
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <!-- Right: Top Tier + Moonshot Radar + Calculator -->
-  <section class="right-stack">
-    <div class="panel">
-      <div class="panel-header">
-        <div class="title">
-          <span class="pill-label">Top tier</span>
-          <span class="muted">Highest stability deals</span>
-        </div>
-        <span class="muted" id="topTierCount">0 live</span>
-      </div>
-      <div class="top-tier-list" id="topTierList"></div>
+        <div class="log-body" id="logBody"></div>
+      </section>
     </div>
 
-    <div class="panel">
-      <div class="panel-header">
-        <div class="title">
-          <span class="pill-label">Moonshot radar</span>
-          <span class="muted">Black Swan triggers</span>
+    <!-- Right -->
+    <section class="right-stack">
+      <div class="panel" id="panelTop">
+        <div class="panel-header">
+          <div class="title"><span class="pill-label">Top tier</span><span class="muted">Highest stability · 15m</span></div>
+          <span class="muted" id="topTierCount">0 live</span>
         </div>
-        <span class="muted" id="moonshotCount">0 armed</span>
-      </div>
-      <div class="moonshot-list" id="moonshotList"></div>
-    </div>
-
-    <div class="panel">
-      <div class="panel-header">
-        <div class="title">
-          <span class="pill-label">Budgeting</span>
-          <span class="muted">Position sizing calculator</span>
-        </div>
-        <span class="muted" id="riskLabel">Risk: 1.0% per trade</span>
+        <div class="top-tier-list" id="topTierList"></div>
       </div>
 
-      <div class="calc-grid">
-        <div class="calc-field">
-          <label for="acctSize">Account size</label>
-          <input id="acctSize" class="calc-input" type="number" placeholder="10000" />
+      <div class="panel" id="panelMoon">
+        <div class="panel-header">
+          <div class="title"><span class="pill-label">Moonshot radar</span><span class="muted">Black swan triggers</span></div>
+          <span class="muted" id="moonshotCount">0 armed</span>
         </div>
-        <div class="calc-field">
-          <label for="riskPct">Risk % per trade</label>
-          <input id="riskPct" class="calc-input" type="number" step="0.1" placeholder="1" />
-        </div>
-        <div class="calc-field">
-          <label for="entryPrice">Entry price</label>
-          <input id="entryPrice" class="calc-input" type="number" step="0.01" placeholder="25.50" />
-        </div>
-        <div class="calc-field">
-          <label for="stopPrice">Stop loss price</label>
-          <input id="stopPrice" class="calc-input" type="number" step="0.01" placeholder="24.00" />
-        </div>
+        <div class="moonshot-list" id="moonshotList"></div>
       </div>
 
-      <div class="calc-slider-row">
-        <span>Confidence weight</span>
-        <input id="confWeight" type="range" min="0.5" max="1.5" step="0.05" value="1" />
-        <span id="confWeightLabel">1.0x</span>
+      <div class="panel" id="panelCalc">
+        <div class="panel-header">
+          <div class="title"><span class="pill-label">Budgeting</span><span class="muted">Live position sizing</span></div>
+          <span class="muted" id="riskLabel">Risk: 1.0%</span>
+        </div>
+        <div class="calc-grid">
+          <div class="calc-field"><label for="calcSym">Symbol</label><select id="calcSym" class="calc-input"></select></div>
+          <div class="calc-field"><label for="acctSize">Account size ($)</label><input id="acctSize" class="calc-input" type="number" inputmode="decimal" placeholder="10000" /></div>
+          <div class="calc-field"><label for="riskPct">Risk % per trade</label><input id="riskPct" class="calc-input" type="number" inputmode="decimal" step="0.1" placeholder="1" /></div>
+          <div class="calc-field"><label for="entryPrice">Entry price</label><input id="entryPrice" class="calc-input" type="number" inputmode="decimal" step="any" /></div>
+          <div class="calc-field" style="grid-column: span 2;"><label for="stopPrice">Stop loss price</label><input id="stopPrice" class="calc-input" type="number" inputmode="decimal" step="any" /></div>
+        </div>
+        <div class="calc-btn-row">
+          <button class="calc-btn long" id="btnLong">Long @ live</button>
+          <button class="calc-btn short" id="btnShort">Short @ live</button>
+        </div>
+        <div class="calc-slider-row">
+          <span>Confidence weight</span>
+          <input id="confWeight" type="range" min="0.5" max="1.5" step="0.05" value="1" />
+          <span id="confWeightLabel">1.00x</span>
+        </div>
+        <div class="calc-output" id="calcOutput"></div>
       </div>
-
-      <div class="calc-output" id="calcOutput">
-        Position size, units, and adjusted risk will appear here.
-      </div>
-    </div>
-  </section>
+    </section>
+  </div>
 </div>
 
-  </div>
-  <script>
-    // ------------- Login Gate Logic -------------
-    const loginUser = document.getElementById("loginUser");
-    const loginPass = document.getElementById("loginPass");
-    const loginBtn = document.getElementById("loginBtn");
-    const loginError = document.getElementById("loginError");
-    const loginGate = document.getElementById("loginGate");
-    const appShell = document.getElementById("appShell");
-
+<script>
 function sha256(s){
   const bytes=new TextEncoder().encode(s),l=bytes.length,bitLen=l*8;
   const padLen=((l+9+63)>>6)<<6,buf=new Uint8Array(padLen);buf.set(bytes);buf[l]=0x80;
@@ -2921,343 +348,617 @@ function sha256(s){
 }
 const K=[1116352408,1899447441,-1245643825,-373957723,961987163,1508970993,-1841331548,-1424204075,-670586216,310598401,607225278,1426881987,1925078388,-2132889090,-1680079193,-1046744716,-459576895,-272742522,264347078,604807628,770255983,1249150122,1555081692,1996064986,-1740746414,-1473132947,-1341970488,-1084653625,-958395405,-710438585,113926993,338241895,666307205,773529912,1294757372,1396182291,1695183700,1986661051,-2117940946,-1838011259,-1564481375,-1474664885,-1035236496,-949202525,-778901479,-694614492,-200395387,275423344,430227734,506948616,659060556,883997877,958139571,1322822218,1537002063,1747873779,1955562222,2024104815,-2067236844,-1933114872,-1866530822,-1538233109,-1090935817,-965641998],H0=[1779033703,-1150833019,1013904242,-1521486534,1359893119,-1694144372,528734635,1541459225];
 
-    // Credentials are stored only as a salted SHA-256 hash. This is a client-side gate:
-    // it keeps the values off the screen but is NOT real security. Use server auth for that.
-    const AUTH_HASH = "710f6638244a35a8a40c3fa920f07aa837d8cb635ebc409fc040f1ed62623814";
-    let failedAttempts = 0;
-    let lockedUntil = 0;
+// ===================================================================
+//  LOGIN (client-side gate: keeps values off screen, NOT real security)
+// ===================================================================
+const AUTH_HASH = "710f6638244a35a8a40c3fa920f07aa837d8cb635ebc409fc040f1ed62623814";
+const $ = (id) => document.getElementById(id);
+const loginUser = $("loginUser"), loginPass = $("loginPass"), loginError = $("loginError");
+let failedAttempts = 0, lockedUntil = 0, started = false;
 
-    function attemptLogin() {
-      const now = Date.now();
-      if (now < lockedUntil) {
-        loginError.textContent = "Too many attempts. Wait a few seconds.";
-        return;
-      }
+function attemptLogin() {
+  const now = Date.now();
+  if (now < lockedUntil) { loginError.textContent = "Too many attempts. Wait a few seconds."; return; }
+  const u = (loginUser.value || "").trim();
+  const p = (loginPass.value || "").trim();
+  if (sha256("g22|" + u + "|" + p) === AUTH_HASH) {
+    failedAttempts = 0; loginError.textContent = "";
+    loginUser.value = ""; loginPass.value = "";
+    $("loginGate").style.display = "none";
+    $("appShell").style.display = "flex";
+    if (!started) { started = true; startApp(); }
+    requestAnimationFrame(drawChart);
+  } else {
+    failedAttempts += 1;
+    if (failedAttempts >= 5) { lockedUntil = now + 10000; failedAttempts = 0; }
+    loginError.textContent = "Access denied.";
+    loginPass.value = "";
+  }
+}
+$("loginBtn").addEventListener("click", attemptLogin);
+[loginUser, loginPass].forEach((e) => e.addEventListener("keydown", (ev) => { if (ev.key === "Enter") attemptLogin(); }));
 
-      const u = (loginUser.value || "").trim();
-      const p = (loginPass.value || "").trim();
+// ===================================================================
+//  HELPERS
+// ===================================================================
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const mean = (a) => a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0;
+const std = (a) => { const m = mean(a); return Math.sqrt(mean(a.map((x) => (x - m) * (x - m)))); };
+function fmtPrice(p) {
+  if (!isFinite(p)) return "–";
+  if (p >= 1000) return p.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (p >= 1) return p.toFixed(2);
+  if (p >= 0.1) return p.toFixed(4);
+  return p.toFixed(5);
+}
+function inputPrice(p) { return p >= 1000 ? p.toFixed(2) : p >= 1 ? p.toFixed(3) : p.toFixed(6); }
+function money(x) { return x.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+function fmtUnits(u) { return u >= 1000 ? u.toFixed(1) : u >= 1 ? u.toFixed(3) : u.toFixed(6); }
+function fmtAgo(ms) {
+  const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (s < 60) return s + "s ago";
+  const m = Math.floor(s / 60);
+  return m < 60 ? m + "m ago" : Math.floor(m / 60) + "h ago";
+}
+function pctText(x) { return (x >= 0 ? "+" : "") + x.toFixed(2) + "%"; }
+function safe(fn) { try { return fn(); } catch (e) { return undefined; } }
 
-      if (sha256("g22|" + u + "|" + p) === AUTH_HASH) {
-        failedAttempts = 0;
-        loginError.textContent = "";
-        loginPass.value = "";
-        loginUser.value = "";
-        loginGate.style.display = "none";
-        appShell.style.display = "flex";
-      } else {
-        failedAttempts += 1;
-        if (failedAttempts >= 5) {
-          lockedUntil = now + 10000;
-          failedAttempts = 0;
-        }
-        loginError.textContent = "Access denied.";
-        loginPass.value = "";
-      }
+// ===================================================================
+//  DATA MODEL
+// ===================================================================
+const SYMBOLS = [
+  { id: "BTCUSDT", label: "BTC", base: 95000 },
+  { id: "ETHUSDT", label: "ETH", base: 3400 },
+  { id: "SOLUSDT", label: "SOL", base: 190 },
+  { id: "BNBUSDT", label: "BNB", base: 650 },
+  { id: "XRPUSDT", label: "XRP", base: 2.3 },
+  { id: "DOGEUSDT", label: "DOGE", base: 0.32 },
+];
+const HISTORY = 240; // candles of history (4h of 1m)
+const FEEDS = [
+  { name: "Binance", rest: "https://data-api.binance.vision", ws: "wss://data-stream.binance.vision" },
+  { name: "Binance.US", rest: "https://api.binance.us", ws: "wss://stream.binance.us:9443" },
+  { name: "Binance", rest: "https://api.binance.com", ws: "wss://stream.binance.com:9443" },
+];
+const state = {};
+SYMBOLS.forEach((s) => { state[s.id] = { id: s.id, label: s.label, candles: [], price: NaN, prev: NaN, lastMsg: 0, lastAnalyze: 0, lastEmit: 0, zRet: 0, zVol: 0, active: true, base: s.base }; });
+let activeSym = "BTCUSDT";
+const events = [];
+let nextEventId = 1;
+const feed = { mode: "connecting", name: "", idx: 0, ws: null, attempts: 0, lastMsg: 0 };
+const activeList = () => SYMBOLS.filter((s) => state[s.id].active && state[s.id].candles.length > 1);
+
+// ===================================================================
+//  STATUS
+// ===================================================================
+function setStatus(mode, name) {
+  feed.mode = mode; if (name) feed.name = name;
+  const dot = $("statusDot"), txt = $("statusText"), note = $("feedNote");
+  dot.className = "dot";
+  if (mode === "live") { dot.classList.add("live"); txt.textContent = "LIVE · " + feed.name; note.textContent = ""; }
+  else if (mode === "sim") { dot.classList.add("sim"); txt.textContent = "SIMULATED DATA"; note.textContent = "Exchange feed unreachable from this network. Running simulated data and retrying in the background."; }
+  else if (mode === "reconnecting") { dot.classList.add("warn"); txt.textContent = "RECONNECTING…"; note.textContent = ""; }
+  else { dot.classList.add("warn"); txt.textContent = "CONNECTING…"; note.textContent = ""; }
+}
+
+// ===================================================================
+//  LIVE FEED (Binance public market data: REST history + WebSocket klines)
+// ===================================================================
+async function fetchJSON(url, ms) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), ms || 6000);
+  try {
+    const r = await fetch(url, { signal: ctl.signal });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return await r.json();
+  } finally { clearTimeout(t); }
+}
+const toCandle = (k) => ({ t: +k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5] });
+
+async function loadHistory(i) {
+  const base = FEEDS[i].rest;
+  const res = await Promise.allSettled(SYMBOLS.map((s) => fetchJSON(base + "/api/v3/klines?symbol=" + s.id + "&interval=1m&limit=" + HISTORY)));
+  let ok = 0;
+  res.forEach((r, idx) => {
+    const S = state[SYMBOLS[idx].id];
+    if (r.status === "fulfilled" && Array.isArray(r.value) && r.value.length > 40) {
+      S.candles = r.value.map(toCandle); S.active = true; ok++;
+      const c = S.candles[S.candles.length - 1]; S.price = c.c; S.prev = c.c; S.lastMsg = Date.now();
+    } else { S.active = false; }
+  });
+  return ok >= 3;
+}
+
+let liveGen = 0, simTimer = null, retryTimer = null;
+async function bootLive() {
+  const gen = ++liveGen;
+  clearTimeout(retryTimer);
+  setStatus("connecting");
+  const forceSim = /[?&]sim\b/.test(location.search);
+  if (!forceSim) {
+    for (let i = 0; i < FEEDS.length; i++) {
+      const ok = await safe(() => loadHistory(i)).catch(() => false);
+      if (gen !== liveGen) return;
+      if (ok) { feed.idx = i; feed.attempts = 0; stopSim(); events.length = 0; connectWS(i); renderAll(); afterUpdate(); return; }
     }
+  }
+  if (gen !== liveGen) return;
+  startSim();
+  if (!forceSim) retryTimer = setTimeout(() => { if (feed.mode === "sim") bootLive(); }, 45000);
+}
 
-    loginBtn.addEventListener("click", attemptLogin);
-    [loginUser, loginPass].forEach((el) => {
-      el.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") attemptLogin();
-      });
-    });
+function connectWS(i) {
+  const f = FEEDS[i];
+  const streams = SYMBOLS.filter((s) => state[s.id].active).map((s) => s.id.toLowerCase() + "@kline_1m").join("/");
+  let ws;
+  try { ws = new WebSocket(f.ws + "/stream?streams=" + streams); } catch (e) { scheduleReconnect(); return; }
+  feed.ws = ws;
+  ws.onopen = () => {
+    if (feed.ws !== ws) return;
+    const wasDown = feed.attempts > 0;
+    feed.attempts = 0; feed.lastMsg = Date.now();
+    setStatus("live", f.name);
+    if (wasDown) safe(() => loadHistory(i)); // backfill any minutes missed while disconnected
+  };
+  ws.onmessage = (ev) => {
+    feed.lastMsg = Date.now();
+    const m = safe(() => JSON.parse(ev.data));
+    if (m) onKline(m.data || m);
+  };
+  ws.onclose = () => { if (feed.ws === ws) scheduleReconnect(); };
+  ws.onerror = () => { safe(() => ws.close()); };
+}
 
-    // ------------- Dummy data wiring for UI preview -------------
+function scheduleReconnect() {
+  if (feed.mode === "sim") return;
+  feed.attempts++;
+  setStatus("reconnecting");
+  if (feed.attempts > 5) {
+    feed.attempts = 0; startSim();
+    retryTimer = setTimeout(() => { if (feed.mode === "sim") bootLive(); }, 45000);
+    return;
+  }
+  setTimeout(() => { if (feed.mode === "reconnecting") connectWS(feed.idx); }, Math.min(15000, 1000 * Math.pow(2, feed.attempts)));
+}
 
-    const sampleSignals = [
-      {
-        symbol: "NVDA",
-        direction: "buy",
-        note: "High stability AI flow",
-        stability: 91,
-        confidence: 0.92,
-        ts: "12:41:02",
-      },
-      {
-        symbol: "BTCUSDT",
-        direction: "buy",
-        note: "Trust Gate + Swan stack alignment",
-        stability: 88,
-        confidence: 0.89,
-        ts: "12:40:18",
-      },
-      {
-        symbol: "TSLA",
-        direction: "sell",
-        note: "Gamma wall unwind",
-        stability: 82,
-        confidence: 0.84,
-        ts: "12:39:45",
-      },
-      {
-        symbol: "SPY",
-        direction: "buy",
-        note: "Index rotation trigger",
-        stability: 79,
-        confidence: 0.8,
-        ts: "12:38:09",
-      },
-    ];
+function onKline(d) {
+  const k = d && d.k; if (!k) return;
+  const S = state[d.s || k.s]; if (!S) return;
+  const c = { t: +k.t, o: +k.o, h: +k.h, l: +k.l, c: +k.c, v: +k.v };
+  if (![c.o, c.h, c.l, c.c, c.v].every(isFinite)) return;
+  const last = S.candles[S.candles.length - 1];
+  if (last && last.t === c.t) S.candles[S.candles.length - 1] = c;
+  else if (!last || c.t > last.t) { S.candles.push(c); if (S.candles.length > HISTORY + 60) S.candles.shift(); }
+  S.prev = S.price; S.price = c.c; S.lastMsg = Date.now();
+  afterUpdate(S.id);
+}
 
-    const sampleMoonshots = [
-      {
-        symbol: "BTCUSDT",
-        grade: "black_swan",
-        label: "Regime shift candidate",
-        reason: "Stability spike vs 90d baseline",
-        ts: "12:40:18",
-      },
-      {
-        symbol: "SOLUSDT",
-        grade: "major",
-        label: "Outlier volume cluster",
-        reason: "3.1σ surge over rolling mean",
-        ts: "12:37:51",
-      },
-    ];
+// Watchdog: force a reconnect if the socket goes silent
+setInterval(() => {
+  if (feed.mode === "live" && Date.now() - feed.lastMsg > 20000) { setStatus("reconnecting"); safe(() => feed.ws && feed.ws.close()); if (feed.mode === "reconnecting" && feed.ws) { const w = feed.ws; feed.ws = null; scheduleReconnect(); } }
+}, 5000);
 
-    const feedBody = document.getElementById("feedBody");
-    const feedToggle = document.getElementById("feedToggle");
-    const feedToggleIcon = document.getElementById("feedToggleIcon");
-    let feedVisible = true;
-
-    function renderFeed() {
-      feedBody.innerHTML = "";
-      sampleSignals.forEach((s) => {
-        const row = document.createElement("div");
-        row.className = "signal-row";
-
-        const main = document.createElement("div");
-        main.className = "signal-main";
-
-        const symbolRow = document.createElement("div");
-        symbolRow.className = "signal-symbol-row";
-
-        const sym = document.createElement("span");
-        sym.className = "badge-symbol";
-        sym.textContent = s.symbol;
-
-        const dir = document.createElement("span");
-        dir.className = "badge-direction" + (s.direction === "sell" ? " sell" : "");
-        dir.textContent = s.direction;
-
-        symbolRow.appendChild(sym);
-        symbolRow.appendChild(dir);
-
-        const note = document.createElement("div");
-        note.className = "signal-note";
-        note.textContent = s.note;
-
-        const meta = document.createElement("div");
-        meta.className = "signal-meta";
-        meta.textContent = `Stability ${s.stability} · ${s.ts}`;
-
-        main.appendChild(symbolRow);
-        main.appendChild(note);
-        main.appendChild(meta);
-
-        const conf = document.createElement("div");
-        conf.className = "confidence";
-
-        const label = document.createElement("div");
-        label.className = "confidence-label";
-        label.textContent = `Confidence ${(s.confidence * 100).toFixed(0)}%`;
-
-        const barShell = document.createElement("div");
-        barShell.className = "confidence-bar-shell";
-
-        const barFill = document.createElement("div");
-        barFill.className = "confidence-bar-fill";
-        barFill.style.width = `${Math.min(100, s.confidence * 100)}%`;
-
-        barShell.appendChild(barFill);
-        conf.appendChild(label);
-        conf.appendChild(barShell);
-
-        row.appendChild(main);
-        row.appendChild(conf);
-        feedBody.appendChild(row);
-      });
+// ===================================================================
+//  SIMULATOR (fallback when the exchange can't be reached)
+// ===================================================================
+const gauss = () => (Math.random() + Math.random() + Math.random() - 1.5) * 2;
+function stopSim() { if (simTimer) { clearInterval(simTimer); simTimer = null; } }
+function startSim() {
+  stopSim();
+  events.length = 0;
+  const now = Date.now(), minute = Math.floor(now / 60000) * 60000;
+  SYMBOLS.forEach((s) => {
+    const S = state[s.id]; S.active = true; S.burst = 0; S.burstMag = 0;
+    S.vpm = 2e5 / s.base; // typical volume per minute
+    let p = s.base; const cs = [];
+    for (let i = HISTORY; i >= 1; i--) {
+      const o = p, c = o * (1 + gauss() * 0.0007);
+      cs.push({ t: minute - i * 60000, o, c, h: Math.max(o, c) * (1 + Math.random() * 0.0004), l: Math.min(o, c) * (1 - Math.random() * 0.0004), v: S.vpm * (0.6 + Math.random() * 0.8) });
+      p = c;
     }
+    cs.push({ t: minute, o: p, h: p, l: p, c: p, v: 0 });
+    S.candles = cs; S.price = p; S.prev = p; S.lastMsg = now;
+  });
+  setStatus("sim");
+  simTimer = setInterval(simTick, 1000);
+  renderAll(); afterUpdate();
+}
+function simTick() {
+  const now = Date.now(), minute = Math.floor(now / 60000) * 60000;
+  SYMBOLS.forEach((s) => {
+    const S = state[s.id]; if (!S.active) return;
+    let cur = S.candles[S.candles.length - 1];
+    if (cur.t < minute) { cur = { t: minute, o: cur.c, h: cur.c, l: cur.c, c: cur.c, v: 0 }; S.candles.push(cur); if (S.candles.length > HISTORY + 60) S.candles.shift(); }
+    if (S.burst <= 0 && Math.random() < 1 / 55) { S.burst = 12; S.burstMag = (0.00012 + Math.random() * 0.00018) * (Math.random() < 0.5 ? 1 : -1); }
+    const bursting = S.burst > 0;
+    const ret = gauss() * 0.00008 + (bursting ? S.burstMag : 0);
+    if (bursting) S.burst--;
+    S.prev = S.price; cur.c *= (1 + ret); S.price = cur.c;
+    cur.h = Math.max(cur.h, cur.c); cur.l = Math.min(cur.l, cur.c);
+    cur.v += (S.vpm / 60) * (bursting ? 4.5 : 1) * (0.5 + Math.random());
+    S.lastMsg = now;
+  });
+  feed.lastMsg = now;
+  afterUpdate();
+}
 
-    feedToggle.addEventListener("click", () => {
-      feedVisible = !feedVisible;
-      feedBody.style.display = feedVisible ? "flex" : "none";
-      feedToggleIcon.textContent = feedVisible ? "▾" : "▸";
-      feedToggle.querySelector("span:nth-child(2)").textContent = feedVisible
-        ? "Hide feed"
-        : "Show feed";
-    });
+// ===================================================================
+//  SIGNAL ENGINE (browser port of Trust Gate + Black Swan logic on the live tape)
+//   stability = 100 * pipeline * 0.25 * (schema + source + pipeline + triangulation)
+//   swan grade from z-score of current 1m move / volume vs 60-candle baseline
+// ===================================================================
+function analyze(id, now) {
+  const S = state[id], cs = S.candles;
+  if (cs.length < 40 || now - S.lastAnalyze < 1000) return;
+  S.lastAnalyze = now;
+  const cur = cs[cs.length - 1];
+  const closed = cs.slice(-61, -1);
+  const rets = closed.map((c) => Math.log(c.c / c.o));
+  const rm = mean(rets), rs = Math.max(std(rets), 1e-5);
+  const curRet = Math.log(cur.c / cur.o);
+  const zRet = (curRet - rm) / rs;
+  const vols = closed.map((c) => c.v);
+  const vm = mean(vols), vs = Math.max(std(vols), vm * 0.1, 1e-12);
+  const elapsed = clamp((now - cur.t) / 60000, 0.25, 1);
+  const zVol = (cur.v / elapsed - vm) / vs;
+  S.zRet = zRet; S.zVol = zVol;
 
-    // ------------- Top Tier and Moonshot Radar -------------
+  const zMax = Math.max(Math.abs(zRet), zVol);
+  if (Math.abs(zRet) < 2 && zVol < 2.5) return;      // nothing notable
+  if (now - S.lastEmit < 60000) return;               // one signal per symbol per minute
 
-    const topTierList = document.getElementById("topTierList");
-    const moonshotList = document.getElementById("moonshotList");
-    const topTierCount = document.getElementById("topTierCount");
-    const moonshotCount = document.getElementById("moonshotCount");
-    const flowCount = document.getElementById("flowCount");
-    const tickerStrip = document.getElementById("tickerStrip");
+  const mom5 = Math.log(cur.c / cs[cs.length - 6].c);
+  const dirUp = (Math.abs(curRet) > 1e-9 ? curRet : mom5) >= 0;
+  const last10 = cs.slice(-11);
+  let agree = 0;
+  for (let i = 1; i < last10.length; i++) if ((last10[i].c >= last10[i - 1].c) === dirUp) agree++;
+  agree /= (last10.length - 1);
 
-    function renderTopTier() {
-      topTierList.innerHTML = "";
-      const top = [...sampleSignals].sort((a, b) => b.stability - a.stability).slice(0, 3);
-      top.forEach((s) => {
-        const card = document.createElement("div");
-        card.className = "deal-card";
+  const schema = [cur.o, cur.h, cur.l, cur.c, cur.v].every(isFinite) ? 1 : 0.4;
+  const source = feed.mode === "live" ? 0.9 : 0.6;
+  const age = (now - S.lastMsg) / 1000;
+  let pipeline = 1; if (age > 10) pipeline *= 0.9; if (age > 30) pipeline *= 0.7; if (age > 120) pipeline *= 0.4;
+  const triang = 0.2 + 0.8 * (0.5 * agree + 0.5 * Math.min(1, Math.max(0, zVol) / 3));
+  const stability = clamp(0.25 * (schema + source + pipeline + triang) * pipeline, 0, 1) * 100;
+  const confidence = clamp(0.5 + 0.1 * zMax, 0.5, 0.99);
 
-        const main = document.createElement("div");
-        main.className = "deal-main";
+  const grade = zMax >= 3.5 ? "black_swan" : zMax >= 2.5 ? "major" : "none";
+  let note;
+  if (Math.abs(zRet) >= 2 && zVol >= 2.5) note = dirUp ? "Momentum surge on heavy volume" : "Selloff on heavy volume";
+  else if (Math.abs(zRet) >= 2) note = dirUp ? "Outsized upside move" : "Outsized downside move";
+  else note = "Volume spike, tape leaning " + (dirUp ? "up" : "down");
+  const label = grade === "black_swan" ? "Regime shift candidate" : zVol > Math.abs(zRet) ? "Outlier volume cluster" : "Outlier move";
+  const atr = mean(cs.slice(-15, -1).map((c) => c.h - c.l));
 
-        const row = document.createElement("div");
-        row.className = "deal-symbol-row";
+  const ev = { id: nextEventId++, symbol: id, label: S.label, direction: dirUp ? "buy" : "sell", stability, confidence, note, ts: now,
+    price: cur.c, zRet, zVol, zMax, grade, swanLabel: label, atr, sim: feed.mode === "sim" };
+  events.unshift(ev); if (events.length > 300) events.pop();
+  S.lastEmit = now;
+  renderAll(ev.id);
+}
 
-        const sym = document.createElement("span");
-        sym.className = "deal-symbol";
-        sym.textContent = s.symbol;
+// ===================================================================
+//  CHART
+// ===================================================================
+let renderQueued = false;
+function afterUpdate(id) {
+  const now = Date.now();
+  if (id) analyze(id, now); else SYMBOLS.forEach((s) => analyze(s.id, now));
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => { renderQueued = false; drawChart(); renderHeader(); calc(); });
+}
 
-        const tier = document.createElement("span");
-        tier.className = "deal-tier-badge";
-        tier.textContent = s.stability >= 90 ? "S Tier" : "A Tier";
+function drawChart() {
+  const cv = $("chartCanvas"); if (!cv) return;
+  const w = cv.clientWidth, h = cv.clientHeight; if (!w || !h) return;
+  const dpr = window.devicePixelRatio || 1;
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+  const S = state[activeSym];
+  if (!S || S.candles.length < 2) { ctx.fillStyle = "#7b86a0"; ctx.font = "12px system-ui"; ctx.textAlign = "left"; ctx.fillText("Connecting to market feed…", 12, 24); return; }
 
-        row.appendChild(sym);
-        row.appendChild(tier);
+  const padL = 6, padR = 64, padT = 10, padB = 18, volH = 34;
+  const plotW = w - padL - padR, priceH = h - padT - padB - volH - 6;
+  const n = Math.min(S.candles.length, Math.max(20, Math.floor(plotW / 7)));
+  const vis = S.candles.slice(-n), sw = plotW / n;
+  let lo = Infinity, hi = -Infinity, vmax = 0;
+  vis.forEach((c) => { lo = Math.min(lo, c.l); hi = Math.max(hi, c.h); vmax = Math.max(vmax, c.v); });
+  const pad = (hi - lo) * 0.06 || hi * 0.001; lo -= pad; hi += pad;
+  const y = (p) => padT + (hi - p) / (hi - lo) * priceH;
 
-        const note = document.createElement("div");
-        note.className = "deal-note";
-        note.textContent = s.note;
+  ctx.lineWidth = 1; ctx.font = "10px system-ui"; ctx.textAlign = "left";
+  for (let i = 0; i <= 4; i++) {
+    const p = lo + (hi - lo) * i / 4, yy = Math.round(y(p)) + 0.5;
+    ctx.strokeStyle = "rgba(55,65,81,.35)"; ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(w - padR, yy); ctx.stroke();
+    ctx.fillStyle = "#7b86a0"; ctx.fillText(fmtPrice(p), w - padR + 6, yy + 3);
+  }
+  const bodyW = Math.max(1, Math.floor(sw * 0.65));
+  vis.forEach((c, i) => {
+    const x = padL + i * sw + sw / 2, col = c.c >= c.o ? "#22c55e" : "#ff4b81";
+    ctx.strokeStyle = col; ctx.fillStyle = col;
+    ctx.beginPath(); ctx.moveTo(Math.round(x) + 0.5, y(c.h)); ctx.lineTo(Math.round(x) + 0.5, y(c.l)); ctx.stroke();
+    ctx.fillRect(Math.round(x - bodyW / 2), y(Math.max(c.o, c.c)), bodyW, Math.max(1, Math.abs(y(c.o) - y(c.c))));
+    const vh = vmax ? c.v / vmax * volH : 0;
+    ctx.globalAlpha = 0.35; ctx.fillRect(Math.round(x - bodyW / 2), h - padB - vh, bodyW, vh); ctx.globalAlpha = 1;
+  });
+  // signal markers
+  events.forEach((e) => {
+    if (e.symbol !== activeSym) return;
+    const idx = vis.findIndex((c) => e.ts >= c.t && e.ts < c.t + 60000); if (idx < 0) return;
+    const c = vis[idx], x = padL + idx * sw + sw / 2, buy = e.direction === "buy";
+    ctx.fillStyle = buy ? "#bef264" : "#fda4af"; ctx.beginPath();
+    if (buy) { const yy = y(c.l) + 5; ctx.moveTo(x, yy); ctx.lineTo(x - 4, yy + 7); ctx.lineTo(x + 4, yy + 7); }
+    else { const yy = y(c.h) - 5; ctx.moveTo(x, yy); ctx.lineTo(x - 4, yy - 7); ctx.lineTo(x + 4, yy - 7); }
+    ctx.closePath(); ctx.fill();
+  });
+  // last price line + tag
+  const last = vis[vis.length - 1], ly = y(last.c), lc = last.c >= last.o ? "#22c55e" : "#ff4b81";
+  ctx.setLineDash([4, 3]); ctx.strokeStyle = lc; ctx.beginPath(); ctx.moveTo(padL, ly); ctx.lineTo(w - padR, ly); ctx.stroke(); ctx.setLineDash([]);
+  ctx.fillStyle = lc; ctx.fillRect(w - padR + 1, ly - 8, padR - 2, 16);
+  ctx.fillStyle = "#020617"; ctx.font = "600 10px system-ui"; ctx.fillText(fmtPrice(last.c), w - padR + 5, ly + 3);
+  // time labels
+  ctx.fillStyle = "#7b86a0"; ctx.font = "10px system-ui"; ctx.textAlign = "center";
+  const step = Math.max(1, Math.round(80 / sw));
+  for (let i = Math.floor(step / 2); i < n; i += step) {
+    ctx.fillText(new Date(vis[i].t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }), padL + i * sw + sw / 2, h - 4);
+  }
+}
+window.addEventListener("resize", () => requestAnimationFrame(drawChart));
 
-        main.appendChild(row);
-        main.appendChild(note);
+function renderHeader() {
+  const S = state[activeSym]; if (!S || !isFinite(S.price)) return;
+  const bp = $("bigPrice"); bp.textContent = fmtPrice(S.price);
+  bp.style.color = S.price > S.prev ? "var(--up)" : S.price < S.prev ? "var(--down)" : "";
+  const ref = S.candles[Math.max(0, S.candles.length - HISTORY)].o, chg = (S.price / ref - 1) * 100;
+  const bc = $("bigChg"); bc.textContent = pctText(chg) + " · 4h"; bc.className = chg >= 0 ? "up" : "down";
+  const win = S.candles.slice(-HISTORY);
+  $("hiLo").textContent = "H " + fmtPrice(Math.max(...win.map((c) => c.h))) + "  L " + fmtPrice(Math.min(...win.map((c) => c.l)));
+  document.querySelectorAll(".sym-tab").forEach((b) => {
+    const T = state[b.dataset.sym]; if (!T || !isFinite(T.price)) return;
+    b.querySelector(".tp").textContent = fmtPrice(T.price);
+    const r = T.candles[Math.max(0, T.candles.length - HISTORY)].o, cg = (T.price / r - 1) * 100;
+    const cel = b.querySelector(".chg"); cel.textContent = pctText(cg); cel.className = "chg " + (cg >= 0 ? "up" : "down");
+  });
+}
 
-        const mini = document.createElement("div");
-        mini.className = "mini-spark";
+function buildSymTabs() {
+  const box = $("symTabs"); box.innerHTML = "";
+  SYMBOLS.forEach((s) => {
+    const b = el("button", "sym-tab" + (s.id === activeSym ? " active" : ""));
+    b.dataset.sym = s.id;
+    b.appendChild(el("b", "", s.label)); b.appendChild(el("span", "tp", "–")); b.appendChild(el("span", "chg", ""));
+    b.addEventListener("click", () => setActiveSym(s.id));
+    box.appendChild(b);
+  });
+}
+function setActiveSym(id) {
+  activeSym = id;
+  document.querySelectorAll(".sym-tab").forEach((b) => b.classList.toggle("active", b.dataset.sym === id));
+  drawChart(); renderHeader();
+}
 
-        card.appendChild(main);
-        card.appendChild(mini);
+// ===================================================================
+//  SIGNAL PANELS
+// ===================================================================
+function confBar(conf) {
+  const box = el("div", "confidence");
+  box.appendChild(el("div", "confidence-label", "Confidence " + Math.round(conf * 100) + "%"));
+  const shell = el("div", "confidence-bar-shell"), fill = el("div", "confidence-bar-fill");
+  fill.style.width = Math.min(100, conf * 100) + "%"; shell.appendChild(fill); box.appendChild(shell);
+  return box;
+}
+function ago(ts) { const s = el("span", "rt", fmtAgo(ts)); s.dataset.ts = ts; return s; }
 
-        topTierList.appendChild(card);
-      });
+function renderFeed(freshId) {
+  const body = $("feedBody"); body.innerHTML = "";
+  const list = events.filter((e) => e.stability >= 75).slice(0, 40);
+  $("flaggedCount").textContent = list.length ? String(list.length) : "";
+  if (!list.length) { body.appendChild(el("div", "empty", "Scanning the live tape for outlier moves… signals appear here the moment one fires.")); return; }
+  list.forEach((e) => {
+    const row = el("div", "signal-row" + (e.direction === "sell" ? " sellrow" : "") + (e.id === freshId ? " fresh" : ""));
+    const main = el("div", "signal-main"), top = el("div", "signal-symbol-row");
+    top.appendChild(el("span", "badge-symbol", e.label));
+    top.appendChild(el("span", "badge-direction" + (e.direction === "sell" ? " sell" : ""), e.direction));
+    if (e.sim) top.appendChild(el("span", "sim-tag", "SIM"));
+    main.appendChild(top); main.appendChild(el("div", "signal-note", e.note));
+    const meta = el("div", "signal-meta"); meta.appendChild(document.createTextNode("Stability " + Math.round(e.stability) + " · $" + fmtPrice(e.price) + " · ")); meta.appendChild(ago(e.ts));
+    main.appendChild(meta);
+    row.appendChild(main); row.appendChild(confBar(e.confidence));
+    row.addEventListener("click", () => loadSignal(e));
+    body.appendChild(row);
+  });
+}
 
-      topTierCount.textContent = `${top.length} live`;
-    }
+function sparkSVG(sym) {
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg"); svg.setAttribute("viewBox", "0 0 76 26"); svg.classList.add("spark"); svg.dataset.sym = sym;
+  const pl = document.createElementNS(NS, "polyline"); pl.setAttribute("fill", "none"); pl.setAttribute("stroke-width", "1.6"); pl.setAttribute("stroke-linejoin", "round");
+  svg.appendChild(pl); updateSpark(svg); return svg;
+}
+function updateSpark(svg) {
+  const S = state[svg.dataset.sym]; if (!S || S.candles.length < 5) return;
+  const pts = S.candles.slice(-30).map((c) => c.c), lo = Math.min(...pts), hi = Math.max(...pts), rg = hi - lo || 1;
+  svg.firstChild.setAttribute("points", pts.map((p, i) => (i / (pts.length - 1) * 74 + 1).toFixed(1) + "," + (24 - (p - lo) / rg * 22).toFixed(1)).join(" "));
+  svg.firstChild.setAttribute("stroke", pts[pts.length - 1] >= pts[0] ? "#22c55e" : "#ff4b81");
+}
 
-    function renderMoonshots() {
-      moonshotList.innerHTML = "";
-      sampleMoonshots.forEach((m) => {
-        const card = document.createElement("div");
-        card.className = "moonshot-card";
+function renderTop(freshId) {
+  const box = $("topTierList"); box.innerHTML = "";
+  const cutoff = Date.now() - 15 * 60000, best = {};
+  events.forEach((e) => { if (e.ts >= cutoff && (!best[e.symbol] || e.stability > best[e.symbol].stability)) best[e.symbol] = e; });
+  const top = Object.values(best).sort((a, b) => b.stability - a.stability).slice(0, 3);
+  $("topTierCount").textContent = top.length + " live";
+  if (!top.length) { box.appendChild(el("div", "empty", "Waiting for the first high-stability signal.")); return; }
+  top.forEach((e) => {
+    const card = el("div", "deal-card" + (e.id === freshId ? " fresh" : "")), main = el("div", "deal-main"), row = el("div", "deal-symbol-row");
+    row.appendChild(el("span", "deal-symbol", e.label));
+    row.appendChild(el("span", "deal-tier-badge", e.stability >= 90 ? "S Tier" : "A Tier"));
+    row.appendChild(el("span", "badge-direction" + (e.direction === "sell" ? " sell" : ""), e.direction));
+    main.appendChild(row); main.appendChild(el("div", "deal-note", e.note));
+    const meta = el("div", "signal-meta"); meta.appendChild(document.createTextNode("Stability " + Math.round(e.stability) + " · ")); meta.appendChild(ago(e.ts)); main.appendChild(meta);
+    const sp = el("div", "spark-box"); sp.appendChild(sparkSVG(e.symbol));
+    const pct = el("div", "pct", ""); pct.dataset.sym = e.symbol; sp.appendChild(pct);
+    card.appendChild(main); card.appendChild(sp);
+    card.addEventListener("click", () => loadSignal(e));
+    box.appendChild(card);
+  });
+  updateSparkPct();
+}
+function updateSparkPct() {
+  document.querySelectorAll(".spark-box .pct").forEach((p) => {
+    const S = state[p.dataset.sym]; if (!S || S.candles.length < 31) return;
+    const c = (S.price / S.candles[S.candles.length - 30].c - 1) * 100;
+    p.textContent = pctText(c) + " 30m"; p.className = "pct " + (c >= 0 ? "up" : "down");
+  });
+}
 
-        const main = document.createElement("div");
-        main.className = "deal-main";
+function renderMoon(freshId) {
+  const box = $("moonshotList"); box.innerHTML = "";
+  const cutoff = Date.now() - 30 * 60000, best = {};
+  events.forEach((e) => { if (e.grade !== "none" && e.ts >= cutoff && (!best[e.symbol] || e.zMax > best[e.symbol].zMax)) best[e.symbol] = e; });
+  const list = Object.values(best).sort((a, b) => b.ts - a.ts).slice(0, 6);
+  $("moonshotCount").textContent = list.length + " armed";
+  if (!list.length) { box.appendChild(el("div", "empty", "No black swan triggers right now. Fires when a move or volume surge goes past 2.5σ of its recent baseline.")); return; }
+  list.forEach((e) => {
+    const card = el("div", "moonshot-card" + (e.id === freshId ? " fresh" : "")), main = el("div", "deal-main");
+    main.appendChild(el("div", "moonshot-label", e.swanLabel));
+    const row = el("div", "deal-symbol-row"); row.appendChild(el("span", "deal-symbol", e.label));
+    const t = el("span", "signal-meta"); t.appendChild(ago(e.ts)); row.appendChild(t);
+    if (e.sim) row.appendChild(el("span", "sim-tag", "SIM"));
+    main.appendChild(row);
+    main.appendChild(el("div", "deal-note", (e.zRet >= 0 ? "+" : "") + e.zRet.toFixed(1) + "σ move · volume " + e.zVol.toFixed(1) + "σ"));
+    const tag = el("div", "swan-grade-tag " + e.grade, e.grade.replace("_", " "));
+    card.appendChild(main); card.appendChild(tag);
+    card.addEventListener("click", () => loadSignal(e));
+    box.appendChild(card);
+  });
+}
 
-        const label = document.createElement("div");
-        label.className = "moonshot-label";
-        label.textContent = m.label;
+function renderLog() {
+  const body = $("logBody"); body.innerHTML = "";
+  $("logCount").textContent = events.length + " total";
+  if (!events.length) { body.appendChild(el("div", "empty", "Nothing logged yet.")); return; }
+  events.slice(0, 100).forEach((e) => {
+    const r = el("div", "log-row");
+    r.appendChild(el("span", "", new Date(e.ts).toLocaleTimeString([], { hour12: false })));
+    const s = el("b", "", e.label); r.appendChild(s);
+    r.appendChild(el("span", e.direction === "buy" ? "up" : "down", e.direction.toUpperCase()));
+    r.appendChild(el("span", "", e.note));
+    r.appendChild(el("span", "", Math.round(e.stability) + " · " + e.zMax.toFixed(1) + "σ"));
+    body.appendChild(r);
+  });
+}
 
-        const symRow = document.createElement("div");
-        symRow.className = "deal-symbol-row";
+function renderHeat() {
+  const box = $("heatStrip"); box.innerHTML = "";
+  SYMBOLS.forEach((s) => {
+    const S = state[s.id]; if (!S.active || !S.candles.length) return;
+    const z = Math.max(Math.abs(S.zRet), S.zVol), cls = z >= 2.5 ? "hot" : z >= 1.5 ? "warm" : "";
+    const arrow = S.zRet >= 0 ? "▲" : "▼";
+    box.appendChild(el("span", "heat-chip " + cls, s.label + " " + arrow + " " + (S.zRet >= 0 ? "+" : "") + S.zRet.toFixed(1) + "σ · vol " + S.zVol.toFixed(1) + "σ"));
+  });
+  const flagged = events.filter((e) => e.stability >= 75).length, moons = events.filter((e) => e.grade !== "none" && e.ts > Date.now() - 30 * 60000).length;
+  $("flowCount").textContent = flagged + " flagged / " + moons + " moonshots";
+}
 
-        const sym = document.createElement("span");
-        sym.className = "deal-symbol";
-        sym.textContent = m.symbol;
+function renderAll(freshId) { renderFeed(freshId); renderTop(freshId); renderMoon(freshId); renderLog(); renderHeat(); }
 
-        const ts = document.createElement("span");
-        ts.className = "signal-meta";
-        ts.textContent = m.ts;
+$("feedToggle").addEventListener("click", () => {
+  const body = $("feedBody"), hide = body.style.display !== "none";
+  body.style.display = hide ? "none" : "flex";
+  $("feedToggleIcon").textContent = hide ? "▸" : "▾";
+  $("feedToggle").lastElementChild.textContent = hide ? "Show feed" : "Hide feed";
+});
 
-        symRow.appendChild(sym);
-        symRow.appendChild(ts);
+// Tabs scroll to their panel
+document.querySelectorAll(".top-tab").forEach((b) => b.addEventListener("click", () => {
+  document.querySelectorAll(".top-tab").forEach((x) => x.classList.toggle("active", x === b));
+  const t = $(b.dataset.target); if (!t) return;
+  t.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (t.classList.contains("panel")) { t.classList.add("flash"); setTimeout(() => t.classList.remove("flash"), 1200); }
+}));
 
-        const reason = document.createElement("div");
-        reason.className = "deal-note";
-        reason.textContent = m.reason;
+// ===================================================================
+//  BUDGETING (live)
+// ===================================================================
+const acctSize = $("acctSize"), riskPct = $("riskPct"), entryPrice = $("entryPrice"), stopPrice = $("stopPrice"),
+      confWeight = $("confWeight"), calcSym = $("calcSym"), calcOutput = $("calcOutput");
+SYMBOLS.forEach((s) => { const o = el("option", "", s.label); o.value = s.id; calcSym.appendChild(o); });
 
-        main.appendChild(label);
-        main.appendChild(symRow);
-        main.appendChild(reason);
+function row(k, v) { return '<div class="row"><span>' + k + '</span><span>' + v + '</span></div>'; }
+function calc() {
+  const S = state[calcSym.value], live = S ? S.price : NaN;
+  const acct = parseFloat(acctSize.value), risk = parseFloat(riskPct.value), entry = parseFloat(entryPrice.value),
+        stop = parseFloat(stopPrice.value), w = parseFloat(confWeight.value);
+  $("confWeightLabel").textContent = w.toFixed(2) + "x";
+  $("riskLabel").textContent = isFinite(risk) ? "Risk: " + risk.toFixed(2) + "% · " + w.toFixed(2) + "x" : "Risk: –";
+  const liveLine = isFinite(live) ? row("Live price", "<strong>$" + fmtPrice(live) + "</strong>") : "";
+  if (![acct, risk, entry, stop].every(isFinite) || acct <= 0 || risk <= 0 || entry <= 0 || stop <= 0 || entry === stop) {
+    calcOutput.innerHTML = liveLine + '<div>Tap a signal, or use Long / Short @ live, then adjust.</div>'; return;
+  }
+  const long = entry > stop, dir = long ? 1 : -1;
+  const riskUSD = acct * (risk / 100) * w, per = Math.abs(entry - stop);
+  const units = Math.floor(riskUSD / per * 1e6) / 1e6, notional = units * entry, lev = notional / acct;
+  let html = liveLine;
+  html += row("Side", "<strong>" + (long ? "Long" : "Short") + "</strong>");
+  html += row("Risk budget", "<strong>$" + money(riskUSD) + "</strong>");
+  html += row("Position size", "<strong>" + fmtUnits(units) + " " + S.label + "</strong>");
+  html += row("Notional", "<strong>$" + money(notional) + "</strong>");
+  html += row("Stop distance", (per / entry * 100).toFixed(2) + "% · $" + fmtPrice(per));
+  html += row("Targets 1R / 2R / 3R", "$" + fmtPrice(entry + dir * per) + " / $" + fmtPrice(entry + dir * 2 * per) + " / $" + fmtPrice(entry + dir * 3 * per));
+  if (isFinite(live)) {
+    const pnl = (live - entry) * dir * units, r = riskUSD ? pnl / riskUSD : 0;
+    html += row("Live P/L", '<strong class="' + (pnl >= 0 ? "up" : "down") + '">' + (pnl >= 0 ? "+" : "−") + "$" + money(Math.abs(pnl)) + " (" + (r >= 0 ? "+" : "−") + Math.abs(r).toFixed(2) + "R)</strong>");
+    if ((long && live <= stop) || (!long && live >= stop)) html += '<div class="warnline">Live price is past your stop.</div>';
+  }
+  if (lev > 1.0001) html += '<div class="warnline">Notional is ' + lev.toFixed(2) + "× your account. Needs leverage.</div>";
+  calcOutput.innerHTML = html;
+}
+function autoSetup(side, atrOverride) {
+  const S = state[calcSym.value]; if (!S || !isFinite(S.price)) return;
+  const atr = atrOverride || mean(S.candles.slice(-15, -1).map((c) => c.h - c.l)) || S.price * 0.002;
+  const entry = S.price, dist = 1.5 * atr;
+  entryPrice.value = inputPrice(entry);
+  stopPrice.value = inputPrice(side === "buy" ? entry - dist : entry + dist);
+  calc();
+}
+function loadSignal(e) {
+  setActiveSym(e.symbol); calcSym.value = e.symbol;
+  autoSetup(e.direction, e.atr);
+  confWeight.value = (Math.round(clamp(0.5 + (e.confidence - 0.5) * 2, 0.5, 1.5) / 0.05) * 0.05).toFixed(2);
+  calc();
+  $("panelCalc").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  $("panelCalc").classList.add("flash"); setTimeout(() => $("panelCalc").classList.remove("flash"), 1200);
+}
+$("btnLong").addEventListener("click", () => autoSetup("buy"));
+$("btnShort").addEventListener("click", () => autoSetup("sell"));
+calcSym.addEventListener("change", () => { entryPrice.value = ""; stopPrice.value = ""; calc(); });
+[acctSize, riskPct, entryPrice, stopPrice, confWeight].forEach((e) => e.addEventListener("input", () => {
+  calc();
+  safe(() => { localStorage.setItem("g22_acct", acctSize.value); localStorage.setItem("g22_risk", riskPct.value); });
+}));
 
-        const tag = document.createElement("div");
-        tag.className = "swan-grade-tag";
-        if (m.grade === "major") tag.classList.add("major");
-        if (m.grade === "black_swan") tag.classList.add("black_swan");
-        tag.textContent = m.grade.replace("_", " ");
-
-        card.appendChild(main);
-        card.appendChild(tag);
-
-        moonshotList.appendChild(card);
-      });
-
-      moonshotCount.textContent = `${sampleMoonshots.length} armed`;
-      flowCount.textContent = `${sampleSignals.length} flagged / ${sampleMoonshots.length} moonshots`;
-    }
-
-    function renderTickerStrip() {
-      tickerStrip.innerHTML = "";
-      sampleSignals.forEach((s) => {
-        const item = document.createElement("span");
-        item.className = "ticker-item";
-        const dirArrow = s.direction === "buy" ? "▲" : "▼";
-        item.textContent = `${s.symbol} ${dirArrow} ${s.stability}`;
-        tickerStrip.appendChild(item);
-      });
-    }
-
-    // ------------- Calculator Logic -------------
-
-    const acctSize = document.getElementById("acctSize");
-    const riskPct = document.getElementById("riskPct");
-    const entryPrice = document.getElementById("entryPrice");
-    const stopPrice = document.getElementById("stopPrice");
-    const confWeight = document.getElementById("confWeight");
-    const confWeightLabel = document.getElementById("confWeightLabel");
-    const calcOutput = document.getElementById("calcOutput");
-    const riskLabel = document.getElementById("riskLabel");
-
-    function calculatePosition() {
-      const acct = parseFloat(acctSize.value);
-      const risk = parseFloat(riskPct.value);
-      const entry = parseFloat(entryPrice.value);
-      const stop = parseFloat(stopPrice.value);
-      const weight = parseFloat(confWeight.value);
-
-      confWeightLabel.textContent = `${weight.toFixed(1)}x`;
-      if (!isFinite(acct) || !isFinite(risk) || !isFinite(entry) || !isFinite(stop) ||
-          acct <= 0 || risk <= 0 || entry <= 0 || entry === stop) {
-        calcOutput.textContent = "Fill account, risk, entry, and stop to size the trade.";
-        return;
-      }
-
-      const riskDollarBase = acct * (risk / 100);
-      const riskDollar = riskDollarBase * weight;
-      const side = entry > stop ? "Long" : "Short"; // stop below entry = long, above = short
-      const perUnitRisk = Math.abs(entry - stop);
-      const units = Math.floor(riskDollar / perUnitRisk);
-      const notional = units * entry;
-
-      calcOutput.innerHTML = `
-        <div>Risk budget: <strong>$${riskDollar.toFixed(2)}</strong> (${risk.toFixed(2)}% × ${weight.toFixed(1)}x)</div>
-        <div>Position size: <strong>${units.toLocaleString()} units</strong> (${side})</div>
-        <div>Approx notional: <strong>$${notional.toFixed(2)}</strong></div>
-      `;
-      riskLabel.textContent = `Risk: ${risk.toFixed(2)}% per trade · weight ${weight.toFixed(1)}x`;
-    }
-
-    [acctSize, riskPct, entryPrice, stopPrice, confWeight].forEach((el) => {
-      el.addEventListener("input", calculatePosition);
-    });
-
-    // Initial render for preview when user logs in
-    function initDashboard() {
-      renderFeed();
-      renderTopTier();
-      renderMoonshots();
-      renderTickerStrip();
-      calculatePosition();
-    }
-
-    // Fire init when the DOM is ready
-    document.addEventListener("DOMContentLoaded", initDashboard);
-  </script>
+// ===================================================================
+//  START
+// ===================================================================
+function startApp() {
+  buildSymTabs();
+  acctSize.value = safe(() => localStorage.getItem("g22_acct")) || "10000";
+  riskPct.value = safe(() => localStorage.getItem("g22_risk")) || "1";
+  renderAll(); calc(); drawChart();
+  bootLive();
+  setInterval(() => {
+    const d = new Date();
+    $("clock").textContent = "UTC " + d.toISOString().slice(11, 19);
+    document.querySelectorAll(".rt").forEach((s) => { s.textContent = fmtAgo(+s.dataset.ts); });
+    document.querySelectorAll(".spark").forEach(updateSpark);
+    updateSparkPct();
+    renderHeat();
+  }, 1000);
+}
+</script>
 </body>
 </html>
